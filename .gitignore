@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.op_agent_memory/
+.op_agent_runs/
+*.lock
+*.log

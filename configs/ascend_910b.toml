@@ -1,0 +1,52 @@
+# 昇腾 Ascend 910B（🟡 验证中：CANN / vllm-ascend 路径仍在实机适配与验收阶段）
+artifacts_dir = "/opt/dpc_om/log/op-agent-runs"
+
+[hardware]
+profile = "ascend-910b"
+
+[engine]
+name = "vllm-ascend"
+model = "TBD"
+allowed_paths = ["vllm_ascend/", "vllm/"]
+verify_script_rel = ".op_agent/verify.py"
+
+[codex]
+mode = "docker"
+docker_image = "rsi-agent:codex"
+codex_config = "/opt/dpc_om/log/codex-config.toml"
+cpus = 4
+timeout_s = 900
+max_inner_iters = 4
+max_hypotheses = 3
+
+[sandbox]
+mode = "docker"
+docker_image = "quay.io/ascend/vllm-ascend:nightly-releases-v0.32.0rc-a3"
+extra_args = ["--net=host", "--ipc=host", "-e", "PYTHONDONTWRITEBYTECODE=1"]
+python_bin = "python3"
+timeout_s = 300
+lock_file = "/opt/dpc_om/log/npu-device.lock"
+
+[gates]
+min_cos = 0.99999
+max_abs_diff = 0.05
+max_top2_logp_err = 0.01
+require_real_layout = true
+require_graph = true
+max_first_to_steady_ratio = 2.5
+max_first_ms_abs = 10.0
+min_speedup_ratio = 1.05
+min_tok_delta_ms = 0.15
+max_regression_ratio = 1.02
+require_cold_l2 = true
+required_batch_sizes = [1, 2, 4, 8, 16, 32]
+
+[memory]
+root = "/opt/dpc_om/log/op-agent-memory"
+max_items_per_kind = 12
+
+[profiler]
+trace_path = ""
+report_path = ""
+anchor_regex = "lm_head"
+saturation_pct = 85.0

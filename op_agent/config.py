@@ -1,0 +1,112 @@
+"""TOML configuration schema for rsi-op-agent."""
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from .backends import HardwareProfile, get_profile
+
+
+class HardwareConfig(BaseModel):
+    profile: str = "gb10-sm121"
+    l2_mb: float | None = Field(default=None, gt=0)
+    spec_bw_gbps: float | None = Field(default=None, gt=0)
+    sustained_bw_gbps: float | None = Field(default=None, gt=0)
+    cold_pool_mb: float | None = Field(default=None, gt=0)
+
+    def resolve(self) -> HardwareProfile:
+        return get_profile(
+            self.profile,
+            l2_mb=self.l2_mb,
+            spec_bw_gbps=self.spec_bw_gbps,
+            sustained_bw_gbps=self.sustained_bw_gbps,
+            cold_pool_mb=self.cold_pool_mb,
+        )
+
+
+class EngineConfig(BaseModel):
+    name: str = "vllm"
+    model: str = "Qwen4-35B-A3B-FP8"
+    allowed_paths: list[str] = Field(default_factory=lambda: ["vllm/"])
+    verify_script_rel: str = ".op_agent/verify.py"
+
+
+class CodexConfig(BaseModel):
+    mode: Literal["local", "docker", "replay"] = "docker"
+    cmd: str = "codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --output-last-message {last_msg} -"
+    docker_image: str = "rsi-agent:codex"
+    codex_config: str = ""
+    cpus: int = Field(default=4, gt=0)
+    timeout_s: float = Field(default=900.0, gt=0)
+    max_inner_iters: int = Field(default=4, gt=0)
+    max_hypotheses: int = Field(default=3, gt=0)
+
+
+class SandboxConfig(BaseModel):
+    mode: Literal["docker", "local", "mock"] = "docker"
+    docker_image: str = "vllm/vllm-openai:qwen4"
+    extra_args: list[str] = Field(
+        default_factory=lambda: ["--gpus", "all", "--ipc=host", "-e", "PYTHONDONTWRITEBYTECODE=1"]
+    )
+    python_bin: str = "python3"
+    timeout_s: float = Field(default=300.0, gt=0)
+    lock_file: str = ".op_agent_device.lock"
+
+
+class GateThresholds(BaseModel):
+    min_cos: float = Field(default=0.99999, ge=-1.0, le=1.0)
+    max_abs_diff: float = Field(default=0.05, ge=0.0)
+    max_top2_logp_err: float = Field(default=0.01, ge=0.0)
+    require_real_layout: bool = False
+    require_graph: bool = True
+    max_first_to_steady_ratio: float = Field(default=2.5, gt=1.0)
+    max_first_ms_abs: float = Field(default=5.0, gt=0.0)
+    min_speedup_ratio: float = Field(default=1.05, gt=1.0)
+    min_tok_delta_ms: float = Field(default=0.10, ge=0.0)
+    max_regression_ratio: float = Field(default=1.02, ge=1.0)
+    require_cold_l2: bool = True
+    required_batch_sizes: list[int] = Field(default_factory=lambda: [1, 2, 4, 8, 16, 32])
+
+
+class MemoryConfig(BaseModel):
+    root: str = ".op_agent_memory"
+    max_items_per_kind: int = Field(default=12, gt=0)
+
+
+class ProfilerConfig(BaseModel):
+    trace_path: str = ""
+    report_path: str = ""
+    anchor_regex: str = r"_lm_head_"
+    saturation_pct: float = Field(default=85.0, gt=0.0, le=100.0)
+    op_bytes_mb: dict[str, float] = Field(default_factory=dict)
+
+
+class AgentConfig(BaseModel):
+    hardware: HardwareConfig = Field(default_factory=HardwareConfig)
+    engine: EngineConfig = Field(default_factory=EngineConfig)
+    codex: CodexConfig = Field(default_factory=CodexConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    gates: GateThresholds = Field(default_factory=GateThresholds)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    profiler: ProfilerConfig = Field(default_factory=ProfilerConfig)
+    artifacts_dir: str = ".op_agent_runs"
+
+    @property
+    def hw(self) -> HardwareProfile:
+        return self.hardware.resolve()
+
+    def scope(self, op: str = "") -> dict[str, str]:
+        return {
+            "soc": self.hardware.profile,
+            "engine": self.engine.name,
+            "model": self.engine.model,
+            "op": op,
+        }
+
+
+def load_config(path: str | Path) -> AgentConfig:
+    data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    return AgentConfig.model_validate(data)

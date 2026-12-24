@@ -1,0 +1,8 @@
+# Copy to codex-config.toml and fill in your OpenAI-compatible responses endpoint (e.g. local DeepSeek-V4-Flash).
+model = "ds-0731"
+model_provider = "local_llm"
+
+[model_providers.local_llm]
+name = "Local DeepSeek-V4-Flash"
+base_url = "http://192.168.110.139:8000/v1"
+wire_api = "responses"
