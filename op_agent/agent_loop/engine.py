@@ -119,10 +119,14 @@ class NativeAgentEngine:
             if force_finish_only:
                 active_tools = tools_for_names({"finish"})
             elif self.lcfg.hard_phase_mask:
-                active_tools = tools_for_names(_PHASE_ALLOWED_TOOLS.get(phase, set()))
+                allowed = set(_PHASE_ALLOWED_TOOLS.get(phase, set()))
+                if phase in (PHASE_IMPLEMENT, PHASE_VERIFY_REPAIR) and phase_turns >= 2:
+                    allowed.discard("read_file")
+                active_tools = tools_for_names(allowed)
             else:
                 active_tools = TOOL_SCHEMAS
             active_names = [((t.get("function") or {}).get("name") or "") for t in active_tools]
+            active_name_set = set(active_names)
 
             compacted, folded, total_chars = self.ctx_mgr.compact(messages)
             t0 = time.monotonic()
@@ -202,6 +206,28 @@ class NativeAgentEngine:
                             "name": tc.name,
                             "content": f"ERROR: malformed JSON arguments for {tc.name}: {exc}",
                         }
+                    )
+                    all_read_only = False
+                    continue
+
+                if self.lcfg.hard_phase_mask and tc.name not in active_name_set:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": (
+                                f"ERROR: tool {tc.name!r} is disabled in phase {phase}. "
+                                f"Choose ONLY from allowed tools: {sorted(active_name_set)}."
+                            ),
+                        }
+                    )
+                    self.journal.emit(
+                        "tool_blocked",
+                        phase=phase,
+                        turn=turn,
+                        tool=tc.name,
+                        allowed=sorted(active_name_set),
                     )
                     all_read_only = False
                     continue

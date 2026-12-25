@@ -62,7 +62,7 @@ def test_hard_phase_masking_and_length_recovery(tmp_path: Path):
         codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=2),
         agent_loop=AgentLoopConfig(
             api_base="http://fake", model="ds",
-            triage_max_turns=1, probe_max_turns=1, implement_max_turns=2, verify_max_turns=2,
+            triage_max_turns=1, probe_max_turns=1, implement_max_turns=4, verify_max_turns=4,
             hard_phase_mask=True,
         ),
         sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "npu.lock")),
@@ -75,16 +75,19 @@ def test_hard_phase_masking_and_length_recovery(tmp_path: Path):
         LLMResponse(tool_calls=[ToolCall("1", "list_files", "{}")]),
         # Turn 2: PROBE (get_symbols/list_files masked out) -> hits budget -> hard advance to IMPLEMENT
         LLMResponse(tool_calls=[ToolCall("2", "run_probe", json.dumps({"code": "print(1)"}))]),
-        # Turn 3: IMPLEMENT (run_probe masked out) -> simulated length truncation -> recover!
+        # Turn 3: IMPLEMENT turn 0 -> hallucinates masked grep_search (MUST be blocked!)
+        LLMResponse(tool_calls=[ToolCall("2b", "grep_search", json.dumps({"pattern": "X"}))]),
+        # Turn 4: IMPLEMENT turn 1 -> read_file still allowed, simulated length truncation -> recover!
+        LLMResponse(tool_calls=[ToolCall("2c", "read_file", json.dumps({"path": "vllm_ascend/op.py"}))]),
         LLMResponse(content="thinking...", tool_calls=[], finish_reason="length"),
-        # Turn 4: IMPLEMENT -> edit + write verify
+        # Turn 6: IMPLEMENT phase_turns>=2 (read_file now masked out too!) -> edit + write verify
         LLMResponse(tool_calls=[
             ToolCall("3", "edit_file", json.dumps({"path": "vllm_ascend/op.py", "old_text": "X = 1", "new_text": "X = 2"})),
             ToolCall("4", "write_file", json.dumps({"path": ".op_agent/verify.py", "content": "pass\n"})),
         ]),
-        # Turn 5: run_verify passes -> force finish-only!
+        # Turn 7: run_verify passes -> force finish-only!
         LLMResponse(tool_calls=[ToolCall("5", "run_verify", "{}")]),
-        # Turn 6: ONLY `finish` tool available!
+        # Turn 8: ONLY `finish` tool available!
         LLMResponse(tool_calls=[ToolCall("6", "finish", json.dumps({
             "action": "submit", "id": "x2", "op": "op", "cited_memory_ids": ["dep-123"]
         }))]),
@@ -96,8 +99,11 @@ def test_hard_phase_masking_and_length_recovery(tmp_path: Path):
     assert "get_symbols" in seen_tool_sets[0]
     assert "get_symbols" not in seen_tool_sets[1]
     assert "run_probe" not in seen_tool_sets[2]
-    assert "run_probe" not in seen_tool_sets[3]
-    assert seen_tool_sets[5] == {"finish"}
+    assert "read_file" in seen_tool_sets[2]
+    assert "read_file" not in seen_tool_sets[5]
+    assert seen_tool_sets[7] == {"finish"}
+    # Verify execution-side block rejected hallucinated grep_search
+    assert any("tool 'grep_search' is disabled in phase IMPLEMENT" in str(m.get("content") or "") for m in prov.calls[3])
 
 
 def test_memory_kinds_attribution_and_demotion(tmp_path: Path):

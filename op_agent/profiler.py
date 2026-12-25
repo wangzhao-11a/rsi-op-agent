@@ -63,6 +63,7 @@ class ProfileReport:
     gap_ms: float
     overlap_ratio: float
     categories: list[CategoryStats] = field(default_factory=list)
+    top_kernels: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -76,6 +77,7 @@ class ProfileReport:
             "dur_sum_ms": round(self.dur_sum_ms, 3),
             "gap_ms": round(self.gap_ms, 3),
             "overlap_ratio": round(self.overlap_ratio, 3),
+            "top_kernels": self.top_kernels,
             "categories": [
                 {
                     "name": c.name,
@@ -189,6 +191,39 @@ def slice_decode_step(
     return events[idxs[pick] + 1 : idxs[pick + 1] + 1]
 
 
+_ASCEND_TASK_TYPES = {
+    "AI_CORE", "AI_VECTOR_CORE", "MIX_AIC", "MIX_AIV", "HCCL", "FFTS_PLUS", "AI_CPU"
+}
+
+
+def _extract_kernel_events(trace_events: list[dict]) -> list[dict]:
+    """Normalize NVIDIA Chrome trace (`cat=kernel`) and Ascend `trace_view.json` (`Task Type`)."""
+    out: list[dict] = []
+    for e in trace_events:
+        if e.get("ph") != "X":
+            continue
+        raw_dur = e.get("dur", 0)
+        try:
+            dur = float(raw_dur)
+        except (TypeError, ValueError):
+            continue
+        if dur <= 0:
+            continue
+        cat = (e.get("cat") or "").lower()
+        args = e.get("args") or {}
+        task_type = args.get("Task Type")
+        name = str(e.get("name") or "")
+        if cat == "kernel" or (task_type in _ASCEND_TASK_TYPES and name != "PROFILING_DISABLE"):
+            try:
+                ts = float(e["ts"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            tid = args.get("Physic Stream Id", e.get("tid"))
+            out.append({"name": name, "ts": ts, "dur": dur, "tid": tid})
+    out.sort(key=lambda e: e["ts"])
+    return out
+
+
 def analyze_trace_events(
     trace_events: list[dict],
     hw: HardwareProfile,
@@ -197,11 +232,7 @@ def analyze_trace_events(
     saturation_pct: float = 85.0,
     rules: list[tuple[str, str]] | None = None,
 ) -> ProfileReport:
-    kernels = [
-        e for e in trace_events
-        if e.get("cat") == "kernel" and e.get("ph") == "X" and e.get("dur", 0) > 0
-    ]
-    kernels.sort(key=lambda e: e["ts"])
+    kernels = _extract_kernel_events(trace_events)
 
     step_mode = False
     target = kernels
@@ -243,8 +274,28 @@ def analyze_trace_events(
             cs.saturated = (cs.bw_util_pct or 0.0) >= saturation_pct
         cats.append(cs)
 
-    # Sort primarily by known headroom if available, else wall_ms
+    # Sort primarily by wall_ms, then raw_ms
     cats.sort(key=lambda c: (-c.wall_ms, -c.raw_ms))
+
+    # Top 15 individual kernels by raw duration
+    k_acc: dict[str, list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+    for e in target:
+        k_acc[e["name"]][0] += 1
+        k_acc[e["name"]][1] += e["dur"]
+    tot_dur_us = sum(v[1] for v in k_acc.values()) or 1.0
+    top_kernels = []
+    for kname, (cnt, dur_us) in sorted(k_acc.items(), key=lambda item: -item[1][1])[:15]:
+        top_kernels.append(
+            {
+                "name": kname,
+                "category": categorize_kernel(kname, rules),
+                "calls": int(cnt),
+                "raw_ms": round(dur_us / 1000.0, 3),
+                "avg_us": round(dur_us / max(1.0, cnt), 1),
+                "pct": round(100.0 * dur_us / tot_dur_us, 2),
+            }
+        )
+
     return ProfileReport(
         hardware=hw.name,
         sustained_bw_gbps=hw.sustained_bw_gbps,
@@ -257,6 +308,7 @@ def analyze_trace_events(
         gap_ms=gap_ms,
         overlap_ratio=overlap_ratio,
         categories=cats,
+        top_kernels=top_kernels,
     )
 
 
@@ -301,4 +353,17 @@ def render_roofline_markdown(report: ProfileReport) -> str:
             f"| `{c.name}` | {c.calls} | {c.raw_ms:.2f} | {c.wall_ms:.2f} | {c.solo_ms:.2f} | {c.ovlp_ms:.2f} | "
             f"{c.wall_pct:.1f}% | {eff} | {ideal} | {hr} | {status} |"
         )
+    if report.top_kernels:
+        lines += [
+            "",
+            "### Top 15 热点算子核（按原始耗时）",
+            "",
+            "| kernel | category | calls | raw_ms | avg_us | raw% |",
+            "|---|---|---:|---:|---:|---:|",
+        ]
+        for k in report.top_kernels:
+            short = k["name"] if len(k["name"]) <= 80 else k["name"][:77] + "..."
+            lines.append(
+                f"| `{short}` | `{k['category']}` | {k['calls']} | {k['raw_ms']:.3f} | {k['avg_us']:.1f} | {k['pct']:.1f}% |"
+            )
     return "\n".join(lines) + "\n"

@@ -61,3 +61,34 @@ def test_slice_decode_step_deduplicates_close_anchor_subkernels():
     assert rep.step_mode is True
     assert rep.span_ms > 20.0
     assert any(c.name == "CuteDSL_skinny_gemm" for c in rep.categories)
+
+
+def test_ascend_trace_view_json_and_top_kernels():
+    hw = get_profile("ascend-910b")
+    events = [
+        {
+            "cat": None, "ph": "X", "ts": "1000.5", "dur": 200.0, "tid": 47,
+            "name": "_hc_combine_final_norm_segmented_kernel",
+            "args": {"Task Type": "AI_VECTOR_CORE", "Physic Stream Id": 47},
+        },
+        {
+            "cat": None, "ph": "X", "ts": "1200.5", "dur": 500.0, "tid": 48,
+            "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+            "args": {"Task Type": "AI_CORE", "Physic Stream Id": 48},
+        },
+        {
+            "cat": None, "ph": "X", "ts": "1700.5", "dur": 0.02, "tid": 47,
+            "name": "PROFILING_DISABLE",
+            "args": {"Task Type": "AI_VECTOR_CORE", "Physic Stream Id": 47},
+        },
+        {"cat": "cpu_op", "ph": "X", "ts": "900.0", "dur": 900.0, "tid": 1, "name": "aten::linear"},
+    ]
+    rep = analyze_trace_events(events, hw=hw, anchor_regex=None)
+    assert rep.num_kernels == 2
+    assert set(rep.streams.keys()) == {"47", "48"}
+    by_cat = {c.name: c for c in rep.categories}
+    assert "HC_triton" in by_cat and "Ascend_matmul" in by_cat
+    assert rep.top_kernels[0]["name"] == "aclnnMatmul_MatMulCommon_MatMulV2"
+    md = render_roofline_markdown(rep)
+    assert "Top 15 热点算子核" in md
+    assert "_hc_combine_final_norm_segmented_kernel" in md
