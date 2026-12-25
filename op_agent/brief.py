@@ -50,6 +50,12 @@ def render_inner_brief(
         f"1. **路径白名单**：只能修改 {allowed} 下的引擎源码，以及临时自检脚本 `{cfg.engine.verify_script_rel}`（交卷前外层会自动删除 `.op_agent/`）。",
         f"2. **编写自检脚本 `{cfg.engine.verify_script_rel}`**：可 `import op_agent_harness`（只读挂载），"
         f"覆盖 `M ∈ [{bs_list}]`，最后调用 `op_agent_harness.emit_report(result)` 输出单行 JSON。",
+        "   `op_agent_harness` 可用函数（无需搜索文件系统）：",
+        "   - `emit_report(report: dict) -> None`",
+        "   - `make_cold_pool(shape, dtype, min_mb: float = 96.0, scale: float = 0.02) -> (list[Tensor], float_pool_mb)`",
+        "   - `check_accuracy_tensors(ref, out, tol_cos=0.99999, check_lm_head_top2=False) -> dict`",
+        "   - `check_cuda_graph_exact(eager_out, capture_fn) -> bool`（会先 warmup 再捕获、清零输出后 replay 校验逐位相等）",
+        "   - `bench_cold_pool_cuda_graph(fns, warmup=3, rep=15) -> float`（返回**微秒 us**）",
         "   报告 JSON 契约（`first_ms` / `steady_ms` / `baseline_ms` 单位均为**毫秒 ms**；注意 `op_agent_harness.bench_cold_pool_cuda_graph()` 返回的是**微秒 us**，必须 `/ 1000.0`）：",
         "   ```json",
         "   {",
