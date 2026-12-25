@@ -31,7 +31,7 @@ _PHASE_ALLOWED_TOOLS: dict[str, set[str]] = {
         "query_trace", "run_probe", "edit_file", "write_file", "finish",
     },
     PHASE_PROBE: {
-        "query_trace", "run_probe", "read_file", "edit_file", "write_file", "git_diff", "finish",
+        "query_trace", "grep_search", "run_probe", "read_file", "edit_file", "write_file", "git_diff", "finish",
     },
     PHASE_IMPLEMENT: {
         "edit_file", "write_file", "revert_file", "read_file", "git_diff",
@@ -160,7 +160,7 @@ class NativeAgentEngine:
                 active_tools = tools_for_names({"finish"})
             elif self.lcfg.hard_phase_mask:
                 allowed = set(_PHASE_ALLOWED_TOOLS.get(phase, set()))
-                if phase in (PHASE_IMPLEMENT, PHASE_VERIFY_REPAIR) and phase_turns >= 2 and not allow_read_next_turn:
+                if phase in (PHASE_IMPLEMENT, PHASE_VERIFY_REPAIR) and phase_turns >= self.lcfg.implement_read_turns and not allow_read_next_turn:
                     allowed.discard("read_file")
                 active_tools = tools_for_names(allowed)
             else:
@@ -369,14 +369,14 @@ class NativeAgentEngine:
 
             # Hard phase transitions + tool masking (prevents read/probe spirals)
             if nudge is None:
-                if phase == PHASE_TRIAGE and (consecutive_ro >= 3 or phase_turns >= self._phase_limit(PHASE_TRIAGE)):
+                if phase == PHASE_TRIAGE and phase_turns >= self._phase_limit(PHASE_TRIAGE):
                     if self.lcfg.hard_phase_mask:
                         phase = PHASE_PROBE
                         phase_turns = 0
                         self.journal.emit("phase_transition", from_phase=PHASE_TRIAGE, to_phase=PHASE_PROBE, turn=turn, reason="budget")
                         nudge = (
-                            "[Loop Controller] Hard phase transition -> PROBE. Inspection tools (`list_files`, `grep_search`, "
-                            "`get_symbols`) are now masked out. Use `query_trace` / `run_probe` to verify one concrete bottleneck "
+                            "[Loop Controller] Hard phase transition -> PROBE. Inspection tools (`list_files`, "
+                            "`get_symbols`) are now masked out. Use `query_trace` / `grep_search` / `run_probe` to verify one concrete bottleneck "
                             "(host/sync/graph bubble or device kernel), or edit the target file and `.op_agent/verify.py` directly."
                         )
                     else:

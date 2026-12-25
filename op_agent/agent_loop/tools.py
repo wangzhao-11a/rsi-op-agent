@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ..profiler import TraceQueryIndex
 from ..sandbox import GateDecision, SandboxRunner
@@ -27,7 +27,7 @@ TOOL_SCHEMAS: list[dict] = [
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Relative dir (default '.')."},
-                    "glob_pattern": {"type": "string", "description": "Filename glob (default '*.py')."},
+                    "glob_pattern": {"type": "string", "description": "Filename or relative-path glob (default '*.py', e.g. '**/qwen4_exp/*.py')."},
                     "limit": {"type": "integer", "description": "Max entries (default 80)."},
                 },
             },
@@ -291,21 +291,39 @@ class OperatorToolRuntime:
 
     def _list_files(self, args: dict) -> ToolResult:
         rel = args.get("path") or "."
-        pattern = args.get("glob_pattern") or "*.py"
+        pattern = (args.get("glob_pattern") or "*.py").replace("\\", "/")
         limit = max(1, min(300, int(args.get("limit") or 80)))
         target, err = self._resolve_safe(rel)
         if err or target is None:
             return ToolResult(err or "ERROR: invalid path", is_read_only=True)
         if not target.exists():
             return ToolResult(f"ERROR: path not found: {rel}", is_read_only=True)
+        has_slash = "/" in pattern
+        pat_variants = [pattern]
+        if pattern.startswith("**/"):
+            pat_variants.append(pattern[3:])
+
+        def _matches(full_path: Path, fname: str) -> bool:
+            if not has_slash:
+                return fnmatch.fnmatch(fname, pattern)
+            rel_target = full_path.relative_to(target).as_posix()
+            rel_ws = full_path.relative_to(self.ws).as_posix()
+            for candidate in (rel_target, rel_ws):
+                pc = PurePosixPath(candidate)
+                for pv in pat_variants:
+                    if fnmatch.fnmatch(candidate, pv) or pc.match(pv):
+                        return True
+            return False
+
         hits: list[str] = []
         for root, dirs, files in os.walk(target):
             dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
             for fn in sorted(files):
                 if fn.endswith(".pyc"):
                     continue
-                if fnmatch.fnmatch(fn, pattern):
-                    hits.append((Path(root) / fn).relative_to(self.ws).as_posix())
+                fp = Path(root) / fn
+                if _matches(fp, fn):
+                    hits.append(fp.relative_to(self.ws).as_posix())
                     if len(hits) >= limit:
                         return ToolResult(
                             f"[list_files: {rel} {pattern}]\n" + "\n".join(hits) + f"\n... (truncated at {limit})",

@@ -466,3 +466,91 @@ def test_duplicate_run_verify_triggers_stuck_loop_breaker_and_journal_details(tm
     wf_calls = [e for e in events if e["event"] == "tool_call" and e["tool"] == "write_file"]
     assert ".op_agent/verify.py" in wf_calls[0]["args_summary"]
 
+
+def test_list_files_supports_nested_path_globs(tmp_path: Path):
+    from op_agent.agent_loop.tools import OperatorToolRuntime
+
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend" / "ops" / "triton" / "qwen4_exp").mkdir(parents=True)
+    (ws / "vllm_ascend" / "ops" / "triton" / "qwen4_exp" / "hc.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "vllm_ascend" / "models" / "qwen4_exp").mkdir(parents=True)
+    (ws / "vllm_ascend" / "models" / "qwen4_exp" / "cpu_length_sync.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "vllm_ascend" / "top.py").write_text("x = 1\n", encoding="utf-8")
+
+    rt = OperatorToolRuntime(ws, ["vllm_ascend/"], ".op_agent/verify.py")
+
+    r1 = rt.execute("list_files", {"path": "vllm_ascend", "glob_pattern": "**/qwen4_exp/*.py"}).output
+    assert "vllm_ascend/ops/triton/qwen4_exp/hc.py" in r1
+    assert "vllm_ascend/models/qwen4_exp/cpu_length_sync.py" in r1
+    assert "vllm_ascend/top.py" not in r1
+
+    r2 = rt.execute("list_files", {"path": "vllm_ascend/ops/triton", "glob_pattern": "qwen4_exp/*.py"}).output
+    assert "vllm_ascend/ops/triton/qwen4_exp/hc.py" in r2
+    assert "cpu_length_sync.py" not in r2
+
+    r3 = rt.execute("list_files", {"path": "vllm_ascend", "glob_pattern": "*.py"}).output
+    assert "vllm_ascend/top.py" in r3
+
+
+def test_triage_honors_triage_max_turns_and_probe_allows_grep_and_custom_read_budget(tmp_path: Path):
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "op.py").write_text("X = 1\n", encoding="utf-8")
+    _init_repo(ws)
+
+    seen_tool_sets: list[set[str]] = []
+
+    class RecordingProvider(ScriptedProvider):
+        def complete(self, messages, tools):
+            seen_tool_sets.append({t["function"]["name"] for t in tools})
+            return super().complete(messages, tools)
+
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake",
+            model="m",
+            triage_max_turns=5,
+            probe_max_turns=1,
+            implement_max_turns=6,
+            verify_max_turns=4,
+            implement_read_turns=4,
+            hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    prov = RecordingProvider(
+        [
+            # 5 read-only TRIAGE turns (must NOT cut off at 3)
+            LLMResponse(tool_calls=[ToolCall("1", "list_files", "{}")]),
+            LLMResponse(tool_calls=[ToolCall("2", "list_files", "{}")]),
+            LLMResponse(tool_calls=[ToolCall("3", "list_files", "{}")]),
+            LLMResponse(tool_calls=[ToolCall("4", "list_files", "{}")]),
+            LLMResponse(tool_calls=[ToolCall("5", "list_files", "{}")]),
+            # Turn 6 (PROBE): grep_search enabled, list_files masked out
+            LLMResponse(tool_calls=[ToolCall("6", "grep_search", json.dumps({"pattern": "X"}))]),
+            # Turns 7-10 (IMPLEMENT pt=0..3): read_file stays enabled with implement_read_turns=4
+            LLMResponse(tool_calls=[ToolCall("7", "read_file", json.dumps({"path": "vllm_ascend/op.py"}))]),
+            LLMResponse(tool_calls=[ToolCall("8", "read_file", json.dumps({"path": "vllm_ascend/op.py"}))]),
+            LLMResponse(tool_calls=[ToolCall("9", "read_file", json.dumps({"path": "vllm_ascend/op.py"}))]),
+            LLMResponse(tool_calls=[ToolCall("10", "read_file", json.dumps({"path": "vllm_ascend/op.py"}))]),
+            # Turn 11 (IMPLEMENT pt=4): read_file now masked out
+            LLMResponse(tool_calls=[ToolCall("11", "finish", json.dumps({"action": "abandon", "op": "op", "reason": "done"}))]),
+        ]
+    )
+    eng = NativeAgentEngine(cfg, provider=prov, sandbox=SandboxRunner(cfg.sandbox, cfg.gates, cfg.hw, mock_fn=lambda _w: (0, "")))
+    reply = eng.propose(ws, "Go")
+    assert reply.returncode == 0
+    for i in range(5):
+        assert "list_files" in seen_tool_sets[i]
+    assert "list_files" not in seen_tool_sets[5]
+    assert "grep_search" in seen_tool_sets[5]
+    for i in (6, 7, 8, 9):
+        assert "read_file" in seen_tool_sets[i]
+    assert "read_file" not in seen_tool_sets[10]
+
+
