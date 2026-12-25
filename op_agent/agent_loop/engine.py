@@ -287,6 +287,11 @@ class NativeAgentEngine:
                         "content": res.output,
                     }
                 )
+                err_tail = ""
+                if res.gate_decision is not None and not res.gate_decision.passed:
+                    raw_lines = [ln.strip() for ln in (res.gate_decision.raw_output or "").splitlines() if ln.strip()]
+                    if raw_lines:
+                        err_tail = raw_lines[-1][:240]
                 self.journal.emit(
                     "tool_call",
                     phase=phase,
@@ -300,6 +305,7 @@ class NativeAgentEngine:
                     failed_gates=res.gate_decision.failed_gates if res.gate_decision else None,
                     gate_summary=res.gate_decision.summary if res.gate_decision else None,
                     gate_mode=res.gate_decision.details.get("mode") if res.gate_decision else None,
+                    gate_err_tail=err_tail or None,
                 )
                 if res.phase_hint and _PHASE_ORDER.get(res.phase_hint, 0) > _PHASE_ORDER.get(phase, 0):
                     old_phase = phase
@@ -322,7 +328,7 @@ class NativeAgentEngine:
                             "Only `finish` is enabled now. Call `finish(action='abandon', op=..., reason=..., cited_memory_ids=[...])`."
                         )
                     else:
-                        sig = f"{res.gate_decision.failed_gates}|{res.gate_decision.summary}|{res.output[:300]}"
+                        sig = f"{res.gate_decision.failed_gates}|{res.gate_decision.summary}|{err_tail[:180]}"
                         if sig == last_verify_sig:
                             dup_verify_count += 1
                         else:
