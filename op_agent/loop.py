@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import brief, profiler
+from .agent_loop import NativeAgentEngine
 from .codex import CodexDriver, ReplayCodexDriver
 from .config import AgentConfig
 from .memory import MemoryStore, ingest_rsi_ledger
@@ -95,21 +96,23 @@ class OpAgentLoop:
     def __init__(
         self,
         cfg: AgentConfig,
-        driver: CodexDriver | OpenAIAgentDriver | ReplayCodexDriver | None = None,
+        driver: CodexDriver | OpenAIAgentDriver | NativeAgentEngine | ReplayCodexDriver | None = None,
         sandbox: SandboxRunner | None = None,
         memory: MemoryStore | None = None,
     ):
         self.cfg = cfg
         self.hw = cfg.hw
+        self.sandbox = sandbox or SandboxRunner(cfg.sandbox, cfg.gates, self.hw)
         if driver is not None:
             self.driver = driver
+        elif cfg.codex.mode == "native_loop":
+            self.driver = NativeAgentEngine(cfg, sandbox=self.sandbox)
         elif cfg.codex.mode == "openai_api":
             self.driver = OpenAIAgentDriver(
                 cfg.codex, cfg.engine.allowed_paths, cfg.engine.verify_script_rel
             )
         else:
             self.driver = CodexDriver(cfg.codex)
-        self.sandbox = sandbox or SandboxRunner(cfg.sandbox, cfg.gates, self.hw)
         self.memory = memory or MemoryStore(cfg.memory.root)
 
     def _load_roofline_md(self) -> str:

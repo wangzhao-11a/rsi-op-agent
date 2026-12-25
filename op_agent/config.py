@@ -34,8 +34,27 @@ class EngineConfig(BaseModel):
     verify_script_rel: str = ".op_agent/verify.py"
 
 
+class AgentLoopConfig(BaseModel):
+    provider: Literal["openai_chat", "anthropic"] = "openai_chat"
+    api_base: str = ""
+    api_key_env: str = "OPENAI_API_KEY"
+    model: str = ""
+    stream: bool = True
+    http_timeout_s: float = Field(default=120.0, gt=0)
+    max_retries: int = Field(default=3, ge=0)
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=8192, gt=0)
+    max_tool_turns: int = Field(default=25, gt=0)
+    triage_max_turns: int = Field(default=5, gt=0)
+    probe_max_turns: int = Field(default=4, gt=0)
+    implement_max_turns: int = Field(default=8, gt=0)
+    verify_max_turns: int = Field(default=8, gt=0)
+    max_context_chars: int = Field(default=90_000, gt=1000)
+    keep_recent_turns: int = Field(default=5, gt=0)
+
+
 class CodexConfig(BaseModel):
-    mode: Literal["local", "docker", "openai_api", "replay"] = "docker"
+    mode: Literal["local", "docker", "openai_api", "native_loop", "replay"] = "docker"
     cmd: str = "codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --output-last-message {last_msg} -"
     docker_image: str = "rsi-agent:codex"
     codex_config: str = ""
@@ -97,6 +116,7 @@ class AgentConfig(BaseModel):
     hardware: HardwareConfig = Field(default_factory=HardwareConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
     codex: CodexConfig = Field(default_factory=CodexConfig)
+    agent_loop: AgentLoopConfig = Field(default_factory=AgentLoopConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     gates: GateThresholds = Field(default_factory=GateThresholds)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)

@@ -11,18 +11,26 @@ allowed_paths = ["vllm_ascend/", "vllm/"]
 verify_script_rel = ".op_agent/verify.py"
 
 [codex]
-# 可选 mode: "openai_api"（直连 OpenAI 兼容接口，无需 Codex CLI）、"local"、"docker"
-mode = "openai_api"
+# 可选 mode: "native_loop"（推荐，自研阶段化 Agent Loop，SSE 流式 + 上下文折叠 + 探针/验证）、"openai_api"、"local"、"docker"
+mode = "native_loop"
+timeout_s = 1200
+max_inner_iters = 3
+max_hypotheses = 2
+
+[agent_loop]
+provider = "openai_chat"
 api_base = "http://127.0.0.1:18000/v1"
 model = "ds-0731"
+stream = true
+http_timeout_s = 120
+max_retries = 3
 max_tool_turns = 24
-http_timeout_s = 180
-docker_image = "rsi-agent:codex"
-codex_config = "/opt/dpc_om/log/codex-config.toml"
-cpus = 4
-timeout_s = 900
-max_inner_iters = 4
-max_hypotheses = 3
+triage_max_turns = 4
+probe_max_turns = 4
+implement_max_turns = 8
+verify_max_turns = 8
+max_context_chars = 80000
+keep_recent_turns = 4
 
 [sandbox]
 mode = "docker"

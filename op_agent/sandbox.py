@@ -346,6 +346,20 @@ class SandboxRunner:
         self.hw = hw
         self.mock_fn = mock_fn
 
+    def run_script_raw(self, workspace: Path, script_rel: str) -> tuple[int, str]:
+        """Run an arbitrary workspace-relative script in the sandbox under exclusive DeviceLock."""
+        script_path = workspace / script_rel
+        if not script_path.exists():
+            return 2, f"Missing script {script_rel}"
+        with DeviceLock(self.cfg.lock_file):
+            if self.cfg.mode == "mock":
+                if self.mock_fn is None:
+                    raise RuntimeError("Sandbox mode='mock' requires mock_fn")
+                return self.mock_fn(workspace)
+            if self.cfg.mode == "local":
+                return self._run_local(workspace, script_path)
+            return self._run_docker(workspace, script_rel)
+
     def run(self, workspace: Path, verify_script_rel: str) -> GateDecision:
         verify_path = workspace / verify_script_rel
         if not verify_path.exists():
@@ -356,16 +370,7 @@ class SandboxRunner:
                 repair_hint=f"请先编写 {verify_script_rel}（可 import op_agent_harness）验证精度/Graph/首调 JIT/冷 L2 多档 M 收益。",
             )
 
-        with DeviceLock(self.cfg.lock_file):
-            if self.cfg.mode == "mock":
-                if self.mock_fn is None:
-                    raise RuntimeError("Sandbox mode='mock' requires mock_fn")
-                rc, out = self.mock_fn(workspace)
-            elif self.cfg.mode == "local":
-                rc, out = self._run_local(workspace, verify_path)
-            else:
-                rc, out = self._run_docker(workspace, verify_script_rel)
-
+        rc, out = self.run_script_raw(workspace, verify_script_rel)
         report = parse_report_json(out)
         return evaluate_gates(report, self.thresholds, self.hw, exit_code=rc, raw_output=out)
 

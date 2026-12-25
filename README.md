@@ -23,8 +23,9 @@ rsi-infra-mini（外层确定性裁判：A/A 标定 · 路径白名单 · L1 贪
 │  2. 溯源记忆库（op_agent/memory.py）                                        │
 │     按 (soc, engine, model) 强匹配召回 facts / failures 黑名单 / recipes；  │
 │     自动 ingest 外层 ledger.jsonl 的 L1 漂移与采纳结果                       │
-│  3. 受控编辑驱动（op_agent/codex.py · op_agent/openai_driver.py）           │
-│     支持 openai_api（直连 OpenAI 兼容接口，无需 Codex CLI）/ docker / local │
+│  3. 自研阶段化 Agent Loop（op_agent/agent_loop/，可选 codex.py / openai_api）│
+│     TRIAGE→PROBE→IMPLEMENT→VERIFY_REPAIR 状态机 · SSE 流式重试 · 上下文折叠 │
+│     AST get_symbols · 循环内 run_probe / run_verify · events.jsonl 事件流   │
 │  4. 4 道强制自检门控（op_agent/sandbox.py + verify_templates.py）           │
 │     ① accuracy（真实布局 + 边界 dummy -1 + cos / max_abs_diff / top2_err）  │
 │     ② graph（CUDA Graph / ACLGraph 捕获与 replay 逐位一致）                 │
