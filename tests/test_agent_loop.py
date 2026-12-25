@@ -238,9 +238,9 @@ def test_native_agent_engine_phased_fsm_nudge_and_loop(tmp_path: Path):
     assert not (ws / ".op_agent").exists()
     assert (ws / "vllm_ascend" / "op.py").read_text(encoding="utf-8") == "SCALE = 2\n"
 
-    # Verify TRIAGE budget nudge was actually injected before Turn 3
+    # Verify TRIAGE -> PROBE transition nudge was actually injected before Turn 3
     turn3_msgs = prov.calls[2]
-    assert any("Phase budget alert (TRIAGE)" in str(m.get("content") or "") for m in turn3_msgs)
+    assert any("Hard phase transition -> PROBE" in str(m.get("content") or "") or "Phase budget alert (TRIAGE)" in str(m.get("content") or "") for m in turn3_msgs)
     # Verify ALL 4 GATES PASSED nudge was injected before Turn 6
     turn6_msgs = prov.calls[5]
     assert any("ALL 4 GATES PASSED" in str(m.get("content") or "") for m in turn6_msgs)

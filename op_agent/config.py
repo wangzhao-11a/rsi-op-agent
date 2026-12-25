@@ -51,6 +51,7 @@ class AgentLoopConfig(BaseModel):
     verify_max_turns: int = Field(default=8, gt=0)
     max_context_chars: int = Field(default=90_000, gt=1000)
     keep_recent_turns: int = Field(default=5, gt=0)
+    hard_phase_mask: bool = True
 
 
 class CodexConfig(BaseModel):

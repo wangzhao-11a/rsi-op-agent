@@ -6,8 +6,22 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-KINDS = ("fact", "failure", "recipe")
-_FILES = {"fact": "facts.jsonl", "failure": "failures.jsonl", "recipe": "recipes.jsonl"}
+KINDS = ("fact", "failure", "recipe", "dependency", "peer")
+_FILES = {
+    "fact": "facts.jsonl",
+    "failure": "failures.jsonl",
+    "recipe": "recipes.jsonl",
+    "dependency": "dependencies.jsonl",
+    "peer": "peers.jsonl",
+}
+_PREFIXES = {
+    "fact": "fct",
+    "failure": "fl",
+    "recipe": "rcp",
+    "dependency": "dep",
+    "peer": "peer",
+}
+_ATTRIBUTION_FILE = "attributions.jsonl"
 
 
 def _now_iso() -> str:
@@ -70,7 +84,7 @@ class MemoryStore:
         self.root.mkdir(parents=True, exist_ok=True)
         norm_scope = {k: str(scope.get(k, "") or "") for k in ("soc", "engine", "model", "op")}
         dkey = dedup_key or f"{kind}:{json.dumps(norm_scope, sort_keys=True)}:{summary}"
-        rid = record_id or _stable_id({"fact": "fct", "failure": "fl", "recipe": "rcp"}[kind], dkey)
+        rid = record_id or _stable_id(_PREFIXES[kind], dkey)
 
         existing = self.load_kind(kind)
         if any(r.get("id") == rid or r.get("dedup_key") == dkey for r in existing):
@@ -90,30 +104,94 @@ class MemoryStore:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return rec
 
+    def record_attribution(
+        self,
+        memory_ids: list[str],
+        outcome: str,
+        op: str = "",
+        run_id: str = "",
+        details: dict | None = None,
+    ) -> int:
+        """Record which cited memory IDs contributed to a win / loss / abandon outcome."""
+        cleaned = [str(m).strip() for m in (memory_ids or []) if str(m).strip()]
+        if not cleaned:
+            return 0
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self.root / _ATTRIBUTION_FILE
+        n = 0
+        with path.open("a", encoding="utf-8") as fh:
+            for mid in cleaned:
+                rec = {
+                    "id": mid,
+                    "outcome": outcome,
+                    "op": op,
+                    "run_id": run_id,
+                    "details": details or {},
+                    "created_at": _now_iso(),
+                }
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                n += 1
+        return n
+
+    def attribution_stats(self) -> dict[str, dict[str, int]]:
+        path = self.root / _ATTRIBUTION_FILE
+        stats: dict[str, dict[str, int]] = {}
+        if not path.exists():
+            return stats
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            mid = str(rec.get("id") or "").strip()
+            if not mid:
+                continue
+            slot = stats.setdefault(mid, {"uses": 0, "wins": 0, "losses": 0, "abandons": 0})
+            slot["uses"] += 1
+            oc = rec.get("outcome")
+            if oc == "win":
+                slot["wins"] += 1
+            elif oc == "loss":
+                slot["losses"] += 1
+            elif oc == "abandon":
+                slot["abandons"] += 1
+        return stats
+
     def query(self, scope: dict[str, str], max_items_per_kind: int = 12) -> dict[str, list[dict]]:
+        stats = self.attribution_stats()
         out: dict[str, list[dict]] = {}
         for kind in KINDS:
-            rows = [
-                r for r in self.load_kind(kind)
-                if r.get("status") == "verified" and _scope_matches(r.get("scope", {}), scope)
-            ]
-            # Most recent first
+            rows = []
+            for r in self.load_kind(kind):
+                if r.get("status") != "verified" or not _scope_matches(r.get("scope", {}), scope):
+                    continue
+                # Demote repeatedly harmful non-failure memories (InferRSI knowledge-quality feedback)
+                st = stats.get(r.get("id", ""))
+                if kind != "failure" and st and st["losses"] >= 3 and st["wins"] == 0:
+                    continue
+                rows.append(r)
             out[kind] = rows[-max_items_per_kind:][::-1]
         return out
 
     def render_markdown(self, scope: dict[str, str], max_items_per_kind: int = 12) -> str:
         data = self.query(scope, max_items_per_kind=max_items_per_kind)
+        stats = self.attribution_stats()
         titles = {
             "fact": "已验证硬件/模型事实（Facts）",
             "failure": "失败与回放漂移黑名单（严禁重复踩坑）",
             "recipe": "已验证算子经验（Recipes）",
+            "dependency": "依赖版本边界与已知坑（Dependencies）",
+            "peer": "跨后端可迁移技法（Peer Techniques）",
         }
         lines = [
             f"## 溯源记忆（scope: soc={scope.get('soc')} / engine={scope.get('engine')} / model={scope.get('model')}）",
             "",
         ]
         any_rows = False
-        for kind in ("failure", "recipe", "fact"):
+        for kind in ("failure", "recipe", "dependency", "peer", "fact"):
             rows = data[kind]
             if not rows:
                 continue
@@ -122,7 +200,9 @@ class MemoryStore:
             for r in rows:
                 op = r.get("scope", {}).get("op")
                 op_tag = f"[{op}] " if op else ""
-                lines.append(f"- `{r['id']}` {op_tag}{r['summary']}")
+                st = stats.get(r["id"])
+                stat_tag = f" (wins={st['wins']}/{st['uses']})" if st else ""
+                lines.append(f"- `{r['id']}` {op_tag}{r['summary']}{stat_tag}")
             lines.append("")
         if not any_rows:
             lines.append("（当前作用域暂无历史记忆。）")
@@ -158,6 +238,7 @@ def ingest_rsi_ledger(
         dkey = f"ledger:{rid}:{n}:{commit}"
         scope = {**base_scope, "op": cid}
 
+        cited = e.get("cited_memory_ids") or []
         if verdict == "improve":
             e2e = (e.get("primary") or {}).get("e2e") or {}
             delta_s = f" (W0 e2e {(e2e['ratio'] - 1) * 100:+.1f}%)" if "ratio" in e2e else ""
@@ -170,6 +251,8 @@ def ingest_rsi_ledger(
             )
             if rec:
                 counts["recipes"] += 1
+            if cited:
+                store.record_attribution(cited, "win", op=cid, run_id=rid, details={"stage": stage})
         elif verdict in ("rejected", "regress") and stage in ("正确性", "服务启动", "守卫负载", "主负载", "快筛"):
             l1 = e.get("l1") or {}
             l1_s = f" [L1 real={l1.get('real')} max_drift={l1.get('max_drift')}]" if l1 else ""
@@ -182,6 +265,8 @@ def ingest_rsi_ledger(
             )
             if rec:
                 counts["failures"] += 1
+            if cited:
+                store.record_attribution(cited, "loss", op=cid, run_id=rid, details={"stage": stage})
     return counts
 
 

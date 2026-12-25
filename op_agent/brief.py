@@ -97,11 +97,11 @@ def render_inner_brief(
         "",
         "改完引擎代码和 `.op_agent/verify.py` 后，在回复末尾输出一个 JSON：",
         '```json',
-        '{"action": "submit", "id": "short-name", "op": "target_op", "hypothesis": "改了什么、预期为什么更快", "expected": "预期主指标变化"}',
+        '{"action": "submit", "id": "short-name", "op": "target_op", "hypothesis": "改了什么、预期为什么更快", "expected": "预期主指标变化", "cited_memory_ids": ["fct-...", "rcp-..."]}',
         '```',
         "如果确认无值得优化的空间或已撞物理带宽墙，不要改文件并输出：",
         '```json',
-        '{"action": "abandon", "op": "target_op", "reason": "放弃原因"}',
+        '{"action": "abandon", "op": "target_op", "reason": "放弃原因", "cited_memory_ids": []}',
         '```',
         "",
     ]

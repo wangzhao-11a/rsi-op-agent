@@ -11,7 +11,7 @@ from ..sandbox import SandboxRunner
 from .context import ContextManager
 from .journal import EventJournal
 from .provider import LLMProvider, build_provider
-from .tools import TOOL_SCHEMAS, OperatorToolRuntime
+from .tools import TOOL_SCHEMAS, OperatorToolRuntime, tools_for_names
 
 PHASE_TRIAGE = "TRIAGE"
 PHASE_PROBE = "PROBE"
@@ -23,6 +23,24 @@ _PHASE_ORDER = {
     PHASE_PROBE: 1,
     PHASE_IMPLEMENT: 2,
     PHASE_VERIFY_REPAIR: 3,
+}
+
+_PHASE_ALLOWED_TOOLS: dict[str, set[str]] = {
+    PHASE_TRIAGE: {
+        "list_files", "get_symbols", "grep_search", "read_file", "git_diff",
+        "run_probe", "edit_file", "write_file", "finish",
+    },
+    PHASE_PROBE: {
+        "run_probe", "read_file", "edit_file", "write_file", "git_diff", "finish",
+    },
+    PHASE_IMPLEMENT: {
+        "edit_file", "write_file", "revert_file", "read_file", "git_diff",
+        "run_verify", "finish",
+    },
+    PHASE_VERIFY_REPAIR: {
+        "run_verify", "edit_file", "write_file", "revert_file", "read_file",
+        "git_diff", "finish",
+    },
 }
 
 _SYSTEM_PROMPT = """You are an autonomous operator optimization agent running inside a phased state machine:
@@ -78,8 +96,16 @@ class NativeAgentEngine:
         phase = PHASE_TRIAGE
         phase_turns = 0
         consecutive_ro = 0
+        length_recoveries = 0
+        force_finish_only = False
         last_content = ""
-        self.journal.emit("loop_start", workspace=str(workspace), phase=phase, max_turns=self.lcfg.max_tool_turns)
+        self.journal.emit(
+            "loop_start",
+            workspace=str(workspace),
+            phase=phase,
+            max_turns=self.lcfg.max_tool_turns,
+            hard_phase_mask=self.lcfg.hard_phase_mask,
+        )
 
         for turn in range(1, self.lcfg.max_tool_turns + 1):
             if time.monotonic() >= deadline:
@@ -90,10 +116,18 @@ class NativeAgentEngine:
                     stderr=f"native_loop timed out after {self.cfg.codex.timeout_s:.0f}s (phase={phase}, turn={turn - 1})",
                 )
 
+            if force_finish_only:
+                active_tools = tools_for_names({"finish"})
+            elif self.lcfg.hard_phase_mask:
+                active_tools = tools_for_names(_PHASE_ALLOWED_TOOLS.get(phase, set()))
+            else:
+                active_tools = TOOL_SCHEMAS
+            active_names = [((t.get("function") or {}).get("name") or "") for t in active_tools]
+
             compacted, folded, total_chars = self.ctx_mgr.compact(messages)
             t0 = time.monotonic()
             try:
-                resp = self.provider.complete(compacted, TOOL_SCHEMAS)
+                resp = self.provider.complete(compacted, active_tools)
             except Exception as exc:
                 self.journal.emit("provider_error", phase=phase, turn=turn, error=str(exc))
                 return CodexReply(
@@ -110,7 +144,8 @@ class NativeAgentEngine:
             ctok = resp.usage.get("completion_tokens", "?")
             print(
                 f"[native_loop {phase} turn {turn}/{self.lcfg.max_tool_turns}] "
-                f"{dt:.1f}s tok={ptok}+{ctok} ctx={total_chars} folded={folded} tools={tool_names}",
+                f"{dt:.1f}s tok={ptok}+{ctok} ctx={total_chars} folded={folded} "
+                f"mask={len(active_names)} tools={tool_names}",
                 flush=True,
             )
             self.journal.emit(
@@ -121,13 +156,25 @@ class NativeAgentEngine:
                 usage=resp.usage,
                 ctx_chars=total_chars,
                 folded=folded,
+                allowed_tools=len(active_names),
+                finish_reason=resp.finish_reason,
                 tools=tool_names,
             )
 
             if not resp.tool_calls:
+                if resp.finish_reason == "length" and length_recoveries < 2:
+                    length_recoveries += 1
+                    nudge = (
+                        "[Loop Controller] Your last output hit max_tokens without calling a tool. "
+                        "Call the next tool immediately with minimal prose."
+                    )
+                    messages.append({"role": "user", "content": nudge})
+                    self.journal.emit("length_recovery", phase=phase, turn=turn, attempt=length_recoveries)
+                    continue
                 parsed = parse_action_card(resp.content)
                 self.journal.emit("loop_end_text", phase=phase, turn=turn, card=parsed)
                 return CodexReply(returncode=0, last_message=resp.content, card=parsed)
+            length_recoveries = 0
 
             assistant_msg: dict = {
                 "role": "assistant",
@@ -180,19 +227,22 @@ class NativeAgentEngine:
                     gate_passed=res.gate_decision.passed if res.gate_decision else None,
                 )
                 if res.phase_hint and _PHASE_ORDER.get(res.phase_hint, 0) > _PHASE_ORDER.get(phase, 0):
+                    old_phase = phase
                     phase = res.phase_hint
                     phase_turns = 0
+                    self.journal.emit("phase_transition", from_phase=old_phase, to_phase=phase, turn=turn, reason="tool")
                 if res.gate_decision is not None:
                     if res.gate_decision.passed:
+                        force_finish_only = True
                         nudge = (
-                            "[Loop Controller] ALL 4 GATES PASSED! Call `finish(action='submit', id=..., op=..., "
-                            "hypothesis=..., expected=...)` immediately without making further edits."
+                            "[Loop Controller] ALL 4 GATES PASSED! Only `finish` is enabled now. "
+                            "Call `finish(action='submit', id=..., op=..., hypothesis=..., expected=..., cited_memory_ids=[...])` immediately."
                         )
                     elif res.gate_decision.fatal_headroom:
+                        force_finish_only = True
                         nudge = (
                             "[Loop Controller] Only the cold-L2 speedup gate failed (headroom too small). "
-                            "Call `finish(action='abandon', op=..., reason=...)` now so the outer loop records "
-                            "this finding and moves on."
+                            "Only `finish` is enabled now. Call `finish(action='abandon', op=..., reason=..., cited_memory_ids=[...])`."
                         )
                 if res.finish_card is not None:
                     finished_card = res.finish_card
@@ -203,27 +253,56 @@ class NativeAgentEngine:
 
             consecutive_ro = (consecutive_ro + 1) if all_read_only else 0
 
-            # Guardrail nudges preventing infinite read spirals and enforcing phase progression
+            # Hard phase transitions + tool masking (prevents read/probe spirals)
             if nudge is None:
                 if phase == PHASE_TRIAGE and (consecutive_ro >= 3 or phase_turns >= self._phase_limit(PHASE_TRIAGE)):
-                    nudge = (
-                        "[Loop Controller] Phase budget alert (TRIAGE): stop bulk-reading files. "
-                        "Use `get_symbols` if needed, then pick ONE concrete operator and either call "
-                        "`run_probe` to measure its real baseline latency/bandwidth or edit the target file "
-                        "and `.op_agent/verify.py` directly."
-                    )
+                    if self.lcfg.hard_phase_mask:
+                        phase = PHASE_PROBE
+                        phase_turns = 0
+                        self.journal.emit("phase_transition", from_phase=PHASE_TRIAGE, to_phase=PHASE_PROBE, turn=turn, reason="budget")
+                        nudge = (
+                            "[Loop Controller] Hard phase transition -> PROBE. Inspection tools (`list_files`, `grep_search`, "
+                            "`get_symbols`) are now masked out. Call `run_probe` to measure one concrete operator or "
+                            "edit the target file and `.op_agent/verify.py` directly."
+                        )
+                    else:
+                        nudge = (
+                            "[Loop Controller] Phase budget alert (TRIAGE): stop bulk-reading files. "
+                            "Use `get_symbols` if needed, then pick ONE concrete operator and either call "
+                            "`run_probe` to measure its real baseline latency/bandwidth or edit the target file "
+                            "and `.op_agent/verify.py` directly."
+                        )
                     consecutive_ro = 0
                 elif phase == PHASE_PROBE and phase_turns >= self._phase_limit(PHASE_PROBE):
-                    nudge = (
-                        "[Loop Controller] Phase budget alert (PROBE): decide now based on measured numbers. "
-                        "Either apply your optimization via `edit_file`/`write_file` (moves to IMPLEMENT) "
-                        "or call `finish(action='abandon', ...)` if headroom is too small."
-                    )
+                    if self.lcfg.hard_phase_mask:
+                        phase = PHASE_IMPLEMENT
+                        phase_turns = 0
+                        self.journal.emit("phase_transition", from_phase=PHASE_PROBE, to_phase=PHASE_IMPLEMENT, turn=turn, reason="budget")
+                        nudge = (
+                            "[Loop Controller] Hard phase transition -> IMPLEMENT. `run_probe` is now masked out. "
+                            "Apply your optimization via `edit_file`/`write_file` and create `.op_agent/verify.py`, "
+                            "or call `finish(action='abandon', ...)` if headroom is too small."
+                        )
+                    else:
+                        nudge = (
+                            "[Loop Controller] Phase budget alert (PROBE): decide now based on measured numbers. "
+                            "Either apply your optimization via `edit_file`/`write_file` (moves to IMPLEMENT) "
+                            "or call `finish(action='abandon', ...)` if headroom is too small."
+                        )
                 elif phase == PHASE_IMPLEMENT and phase_turns >= self._phase_limit(PHASE_IMPLEMENT):
-                    nudge = (
-                        "[Loop Controller] Phase budget alert (IMPLEMENT): finish writing `.op_agent/verify.py` "
-                        "and call `run_verify` now to test all 4 gates on the real device."
-                    )
+                    if self.lcfg.hard_phase_mask:
+                        phase = PHASE_VERIFY_REPAIR
+                        phase_turns = 0
+                        self.journal.emit("phase_transition", from_phase=PHASE_IMPLEMENT, to_phase=PHASE_VERIFY_REPAIR, turn=turn, reason="budget")
+                        nudge = (
+                            "[Loop Controller] Hard phase transition -> VERIFY_REPAIR. Finish `.op_agent/verify.py` "
+                            "and call `run_verify` now to test all 4 gates on the real device."
+                        )
+                    else:
+                        nudge = (
+                            "[Loop Controller] Phase budget alert (IMPLEMENT): finish writing `.op_agent/verify.py` "
+                            "and call `run_verify` now to test all 4 gates on the real device."
+                        )
             if nudge:
                 messages.append({"role": "user", "content": nudge})
                 self.journal.emit("phase_nudge", phase=phase, turn=turn, nudge=nudge)

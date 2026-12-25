@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import profiler
+from . import dashboard, doctor, profiler
 from .backends import get_profile
 from .config import load_config
 from .loop import OpAgentLoop
@@ -59,6 +59,17 @@ def main(argv: list[str] | None = None) -> int:
     m_ing.add_argument("--engine", default="vllm")
     m_ing.add_argument("--model", default="Qwen4-35B-A3B-FP8")
 
+    p_doc = sub.add_parser("doctor", help="Preflight check for hardware, workspace, LLM endpoint, sandbox, and memory")
+    p_doc.add_argument("--config", required=True, help="TOML config path")
+    p_doc.add_argument("--workspace", default=".", help="Target engine workspace directory")
+    p_doc.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_dash = sub.add_parser("dashboard", help="Render standalone single-file HTML trace & attribution dashboard")
+    p_dash.add_argument("--runs-dir", required=True, help="op-agent artifacts directory containing events.jsonl / trajectories")
+    p_dash.add_argument("--ledger", help="Optional rsi-infra-mini ledger.jsonl path")
+    p_dash.add_argument("--memory-root", help="Optional memory store directory")
+    p_dash.add_argument("--out", help="Output HTML path (default: <runs-dir>/dashboard.html)")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "run":
@@ -109,6 +120,25 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         scope = {"soc": args.soc, "engine": args.engine, "model": args.model, "op": ""}
         print(store.render_markdown(scope))
+        return 0
+
+    if args.cmd == "doctor":
+        cfg = load_config(args.config)
+        rep = doctor.run_doctor(cfg, args.workspace)
+        if args.json:
+            print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(rep.render_text())
+        return 0 if rep.passed else 1
+
+    if args.cmd == "dashboard":
+        data = dashboard.build_dashboard_data(
+            args.runs_dir, ledger_path=args.ledger, memory_root=args.memory_root
+        )
+        out_path = Path(args.out) if args.out else Path(args.runs_dir) / "dashboard.html"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(dashboard.render_dashboard_html(data), encoding="utf-8")
+        print(f"wrote dashboard: {out_path}")
         return 0
 
     return 1

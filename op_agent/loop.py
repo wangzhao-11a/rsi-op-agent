@@ -256,11 +256,16 @@ class OpAgentLoop:
                     step_rec["outcome"] = "submitted"
                     trajectory.append(step_rec)
                     _cleanup_temp(ws, verify_rel)
+                    cited_ids = list(card.get("cited_memory_ids") or [])
+                    if cited_ids:
+                        self.memory.record_attribution(cited_ids, "win", op=current_op, details={"summary": decision.summary})
                     out_card = {
                         "id": card.get("id") or f"op-h{h_idx}",
                         "hypothesis": card.get("hypothesis") or f"Verified via 4-gate sandbox ({decision.summary})",
                         "expected": card.get("expected") or decision.summary,
                     }
+                    if cited_ids:
+                        out_card["cited_memory_ids"] = cited_ids
                     if rsi_card_path:
                         Path(rsi_card_path).write_text(
                             json.dumps(out_card, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -279,6 +284,9 @@ class OpAgentLoop:
                 step_rec["outcome"] = "gate_failed"
                 trajectory.append(step_rec)
                 if decision.fatal_headroom:
+                    cited_ids = list(card.get("cited_memory_ids") or [])
+                    if cited_ids:
+                        self.memory.record_attribution(cited_ids, "abandon", op=current_op, details={"summary": decision.summary})
                     self.memory.add(
                         "failure",
                         scope={**base_scope, "op": current_op},
@@ -294,6 +302,9 @@ class OpAgentLoop:
             else:
                 # Exhausted inner repairs for this hypothesis
                 if last_decision is not None:
+                    cited_ids = list(card.get("cited_memory_ids") or [])
+                    if cited_ids:
+                        self.memory.record_attribution(cited_ids, "loss", op=current_op, details={"summary": last_decision.summary})
                     self.memory.add(
                         "failure",
                         scope={**base_scope, "op": current_op},

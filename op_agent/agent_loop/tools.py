@@ -167,12 +167,22 @@ TOOL_SCHEMAS: list[dict] = [
                     "hypothesis": {"type": "string"},
                     "expected": {"type": "string"},
                     "reason": {"type": "string"},
+                    "cited_memory_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "IDs of memory entries (e.g. fct-..., rcp-..., fl-..., dep-..., peer-...) that guided this decision.",
+                    },
                 },
                 "required": ["action"],
             },
         },
     },
 ]
+
+
+def tools_for_names(allowed_names: set[str]) -> list[dict]:
+    """Filter TOOL_SCHEMAS to only the tool names permitted in the current phase."""
+    return [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") in allowed_names]
 
 
 @dataclass
@@ -478,11 +488,14 @@ class OperatorToolRuntime:
         if name == "run_verify":
             return self._run_verify()
         if name == "finish":
-            card = {
+            card: dict = {
                 k: str(args[k])
                 for k in ("action", "id", "op", "hypothesis", "expected", "reason")
                 if k in args and args[k] is not None
             }
+            cited = args.get("cited_memory_ids")
+            if isinstance(cited, list):
+                card["cited_memory_ids"] = [str(x).strip() for x in cited if str(x).strip()]
             if not card.get("action"):
                 card["action"] = "submit"
             return ToolResult("OK: finished", finish_card=card)

@@ -39,6 +39,8 @@ def parse_action_card(text: str) -> dict:
                 for k in ("id", "hypothesis", "expected", "action", "op", "reason")
                 if k in obj
             }
+            if isinstance(obj.get("cited_memory_ids"), list):
+                card["cited_memory_ids"] = [str(x).strip() for x in obj["cited_memory_ids"] if str(x).strip()]
     return card
 
 
