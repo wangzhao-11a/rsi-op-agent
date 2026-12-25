@@ -52,6 +52,7 @@ class AgentLoopConfig(BaseModel):
     implement_read_turns: int = Field(default=2, ge=0)
     max_context_chars: int = Field(default=90_000, gt=1000)
     keep_recent_turns: int = Field(default=5, gt=0)
+    fold_only_over_budget: bool = True
     hard_phase_mask: bool = True
 
 

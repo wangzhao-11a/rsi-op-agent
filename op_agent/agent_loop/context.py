@@ -26,20 +26,29 @@ def _first_header_line(text: str) -> str:
 class ContextManager:
     """Fold old verbose tool outputs so LLM prompt size stays bounded across long loops."""
 
-    def __init__(self, max_context_chars: int = 90_000, keep_recent_turns: int = 5):
+    def __init__(
+        self,
+        max_context_chars: int = 90_000,
+        keep_recent_turns: int = 5,
+        fold_only_over_budget: bool = False,
+    ):
         self.max_context_chars = max_context_chars
         self.keep_recent_turns = keep_recent_turns
+        self.fold_only_over_budget = fold_only_over_budget
 
     def compact(self, messages: list[dict]) -> tuple[list[dict], int, int]:
         """Mutate-free compaction; returns (compacted_messages, folded_count, total_chars)."""
         out = [dict(m) for m in messages]
+        total = _total_chars(out)
         if len(out) <= 2:
-            return out, 0, _total_chars(out)
+            return out, 0, total
+        if self.fold_only_over_budget and total <= self.max_context_chars:
+            return out, 0, total
 
         # Find indices of assistant turns to keep the last `keep_recent_turns` turns verbatim
         assistant_idxs = [i for i in range(2, len(out)) if out[i].get("role") == "assistant"]
         if len(assistant_idxs) <= self.keep_recent_turns:
-            return out, 0, _total_chars(out)
+            return out, 0, total
 
         cutoff = assistant_idxs[-self.keep_recent_turns]
         folded = 0
@@ -57,6 +66,10 @@ class ContextManager:
                     f"[folded {name}: {hdr} ({len(content)} chars folded); re-read specific lines if needed]"
                 )
                 folded += 1
+                if self.fold_only_over_budget:
+                    total = _total_chars(out)
+                    if total <= self.max_context_chars:
+                        return out, folded, total
 
         total = _total_chars(out)
         # Pass 2: if still over budget, trim old probe/verify outputs to tail 500 chars

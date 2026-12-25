@@ -554,3 +554,36 @@ def test_triage_honors_triage_max_turns_and_probe_allows_grep_and_custom_read_bu
     assert "read_file" not in seen_tool_sets[10]
 
 
+def test_context_manager_fold_only_over_budget_preserves_reads():
+    from op_agent.agent_loop.context import ContextManager
+
+    r1 = "[a.py: lines 1-50]\n" + ("a" * 800)
+    r2 = "[b.py: lines 1-50]\n" + ("b" * 800)
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "brief"},
+        {"role": "assistant", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "1", "name": "read_file", "content": r1},
+        {"role": "assistant", "tool_calls": [{"id": "2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "2", "name": "read_file", "content": r2},
+        {"role": "assistant", "tool_calls": [{"id": "3", "type": "function", "function": {"name": "git_diff", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "3", "name": "git_diff", "content": "clean"},
+    ]
+
+    # Under budget: ZERO folding even for old read_file outputs
+    cm_roomy = ContextManager(max_context_chars=5000, keep_recent_turns=1, fold_only_over_budget=True)
+    comp, folded, _ = cm_roomy.compact(msgs)
+    assert folded == 0
+    assert comp[3]["content"] == r1
+    assert comp[5]["content"] == r2
+
+    # Slightly over budget: folds oldest read (r1) only and preserves r2 verbatim
+    cm_tight = ContextManager(max_context_chars=1500, keep_recent_turns=1, fold_only_over_budget=True)
+    comp2, folded2, total2 = cm_tight.compact(msgs)
+    assert folded2 == 1
+    assert comp2[3]["content"].startswith("[folded read_file:")
+    assert comp2[5]["content"] == r2
+    assert total2 <= 1500
+
+
+

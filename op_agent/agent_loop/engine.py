@@ -104,6 +104,7 @@ class NativeAgentEngine:
         self.ctx_mgr = ContextManager(
             max_context_chars=self.lcfg.max_context_chars,
             keep_recent_turns=self.lcfg.keep_recent_turns,
+            fold_only_over_budget=self.lcfg.fold_only_over_budget,
         )
         default_journal = Path(cfg.artifacts_dir) / "events.jsonl"
         self.journal = EventJournal(journal_path or default_journal)
