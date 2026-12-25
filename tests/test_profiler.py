@@ -45,3 +45,19 @@ def test_multistream_sweep_line_and_roofline():
     md = render_roofline_markdown(rep)
     assert "overlap_ratio = 1.222" in md
     assert "SATURATED（跳过）" in md
+
+
+def test_slice_decode_step_deduplicates_close_anchor_subkernels():
+    hw = get_profile("gb10-sm121")
+    # Simulate coarse + rescore inside the same _lm_head_ call (~1.2 ms start-to-start, like real profile3)
+    events = [
+        {"cat": "kernel", "ph": "X", "ts": 0, "dur": 1185, "tid": 7, "name": "_lm_head_q4_coarse_kernel"},
+        {"cat": "kernel", "ph": "X", "ts": 1233, "dur": 22, "tid": 7, "name": "_lm_head_bf16_rescore_kernel"},
+        {"cat": "kernel", "ph": "X", "ts": 1300, "dur": 20000, "tid": 7, "name": "CuteSkinnyGemm"},
+        {"cat": "kernel", "ph": "X", "ts": 23000, "dur": 1094, "tid": 7, "name": "_lm_head_q4_coarse_kernel"},
+        {"cat": "kernel", "ph": "X", "ts": 24140, "dur": 11, "tid": 7, "name": "_lm_head_bf16_rescore_kernel"},
+    ]
+    rep = analyze_trace_events(events, hw=hw, anchor_regex=r"_lm_head_")
+    assert rep.step_mode is True
+    assert rep.span_ms > 20.0
+    assert any(c.name == "CuteDSL_skinny_gemm" for c in rep.categories)

@@ -40,7 +40,7 @@ class CodexConfig(BaseModel):
     docker_image: str = "rsi-agent:codex"
     codex_config: str = ""
     cpus: int = Field(default=4, gt=0)
-    timeout_s: float = Field(default=900.0, gt=0)
+    timeout_s: float = Field(default=1500.0, gt=0)
     max_inner_iters: int = Field(default=4, gt=0)
     max_hypotheses: int = Field(default=3, gt=0)
 
@@ -80,7 +80,7 @@ class MemoryConfig(BaseModel):
 class ProfilerConfig(BaseModel):
     trace_path: str = ""
     report_path: str = ""
-    anchor_regex: str = r"_lm_head_"
+    anchor_regex: str = r"_lm_head_q4_coarse_kernel"
     saturation_pct: float = Field(default=85.0, gt=0.0, le=100.0)
     op_bytes_mb: dict[str, float] = Field(default_factory=dict)
 

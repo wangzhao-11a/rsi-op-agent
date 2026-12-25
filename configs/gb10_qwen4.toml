@@ -15,7 +15,7 @@ mode = "docker"
 docker_image = "rsi-agent:codex"
 codex_config = "/home/admin/rsi-dgx/rsi-infra-mini/examples/vllm-dgx/codex-config.toml"
 cpus = 4
-timeout_s = 900
+timeout_s = 1500
 max_inner_iters = 4
 max_hypotheses = 3
 
@@ -49,5 +49,5 @@ max_items_per_kind = 12
 [profiler]
 trace_path = ""
 report_path = ""
-anchor_regex = "_lm_head_"
+anchor_regex = "_lm_head_q4_coarse_kernel"
 saturation_pct = 85.0

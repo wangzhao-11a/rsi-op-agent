@@ -159,10 +159,22 @@ def _sweep_line_attribution(
     return span_us / 1000.0, union_us / 1000.0, dur_sum_us / 1000.0, gap_us / 1000.0, acc
 
 
-def slice_decode_step(events: list[dict], anchor_regex: str, skip_steps: int = 2) -> list[dict]:
-    """Extract a single steady-state step between two consecutive anchor kernel calls."""
+def slice_decode_step(
+    events: list[dict],
+    anchor_regex: str,
+    skip_steps: int = 2,
+    min_step_us: float = 3000.0,
+) -> list[dict]:
+    """Extract a single steady-state step between two anchor kernel calls at least min_step_us apart."""
     pat = re.compile(anchor_regex, re.IGNORECASE)
-    idxs = [i for i, e in enumerate(events) if pat.search(e["name"])]
+    raw_idxs = [i for i, e in enumerate(events) if pat.search(e["name"])]
+    if len(raw_idxs) < 2:
+        return events
+    # Deduplicate intra-step sub-kernels (e.g. coarse + rescore within the same lm_head call)
+    idxs = [raw_idxs[0]]
+    for i in raw_idxs[1:]:
+        if events[i]["ts"] - events[idxs[-1]]["ts"] >= min_step_us:
+            idxs.append(i)
     if len(idxs) < 2:
         return events
     pick = min(skip_steps, len(idxs) - 2)
@@ -172,7 +184,7 @@ def slice_decode_step(events: list[dict], anchor_regex: str, skip_steps: int = 2
 def analyze_trace_events(
     trace_events: list[dict],
     hw: HardwareProfile,
-    anchor_regex: str | None = r"_lm_head_",
+    anchor_regex: str | None = r"_lm_head_q4_coarse_kernel",
     op_bytes_mb: dict[str, float] | None = None,
     saturation_pct: float = 85.0,
     rules: list[tuple[str, str]] | None = None,
@@ -243,7 +255,7 @@ def analyze_trace_events(
 def analyze_trace_file(
     trace_path: str | Path,
     hw: HardwareProfile,
-    anchor_regex: str | None = r"_lm_head_",
+    anchor_regex: str | None = r"_lm_head_q4_coarse_kernel",
     op_bytes_mb: dict[str, float] | None = None,
     saturation_pct: float = 85.0,
 ) -> ProfileReport:

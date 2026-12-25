@@ -188,6 +188,8 @@ class OpAgentLoop:
 
                 if reply.returncode != 0:
                     step_rec["outcome"] = "codex_error"
+                    if reply.stderr:
+                        step_rec["codex_stderr"] = reply.stderr[-500:]
                     trajectory.append(step_rec)
                     prior_attempts.append(f"假设#{h_idx} Codex 退出码 {reply.returncode}：{reply.stderr[-120:]}")
                     _reset_workspace(ws, verify_rel)

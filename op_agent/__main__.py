@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
 from . import profiler
@@ -31,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prof = sub.add_parser("profile", help="Analyze Chrome/PyTorch trace with multi-stream Roofline attribution")
     p_prof.add_argument("--trace", required=True, help="Path to *.pt.trace.json")
     p_prof.add_argument("--hardware", default="gb10-sm121", help="Hardware profile name")
-    p_prof.add_argument("--anchor", default="_lm_head_", help="Decode-step anchor kernel regex (empty for full trace)")
+    p_prof.add_argument("--anchor", default="_lm_head_q4_coarse_kernel", help="Decode-step anchor kernel regex (empty for full trace)")
     p_prof.add_argument("--bytes-json", help="Optional JSON file mapping category -> MB/token")
     p_prof.add_argument("--out", help="Write markdown summary to this path")
     p_prof.add_argument("--json-out", help="Write structured JSON report to this path")
@@ -91,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.workspace).resolve(), cfg.engine.verify_script_rel
         )
         print(json.dumps(dec.to_dict(), ensure_ascii=False, indent=2))
+        if not dec.passed and dec.raw_output:
+            print(dec.raw_output, file=sys.stderr)
         return 0 if dec.passed else 1
 
     if args.cmd == "memory":
