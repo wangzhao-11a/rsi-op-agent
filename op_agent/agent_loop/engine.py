@@ -52,6 +52,41 @@ _SYSTEM_PROMPT = """You are an autonomous inference performance optimization age
 Keep every step focused, fast, and strictly grounded in real measurements."""
 
 
+def _summarize_tool_args(name: str, args: dict) -> str:
+    """Build a compact diagnostic summary of tool call arguments for events.jsonl."""
+    if name in ("list_files", "git_diff"):
+        parts = [str(args.get("path") or ".")]
+        if args.get("glob_pattern"):
+            parts.append(str(args["glob_pattern"]))
+        return " ".join(parts)[:160]
+    if name == "get_symbols":
+        return str(args.get("path") or "")[:160]
+    if name == "grep_search":
+        return f"pat={args.get('pattern')!r} path={args.get('path') or '.'}"[:160]
+    if name == "read_file":
+        s = args.get("start_line") or 1
+        e = args.get("end_line") or ""
+        return f"{args.get('path') or ''}:{s}-{e}"[:160]
+    if name in ("edit_file", "write_file", "revert_file"):
+        path = str(args.get("path") or "")
+        if name == "write_file":
+            return f"{path} ({len(str(args.get('content') or ''))} chars)"[:160]
+        if name == "edit_file":
+            return f"{path} (old={len(str(args.get('old_text') or ''))} new={len(str(args.get('new_text') or ''))})"[:160]
+        return path[:160]
+    if name == "query_trace":
+        parts = [str(args.get("action") or "summary")]
+        for k in ("before", "after", "pattern", "cat"):
+            if args.get(k):
+                parts.append(f"{k}={args[k]}")
+        return " ".join(parts)[:160]
+    if name == "run_probe":
+        return f"code={len(str(args.get('code') or ''))} chars"[:160]
+    if name == "finish":
+        return f"action={args.get('action')} op={args.get('op') or ''}"[:160]
+    return ""
+
+
 class NativeAgentEngine:
     """Self-owned phased Agent Loop compatible with OpAgentLoop's driver interface."""
 
@@ -100,6 +135,9 @@ class NativeAgentEngine:
         consecutive_ro = 0
         length_recoveries = 0
         force_finish_only = False
+        allow_read_next_turn = False
+        last_verify_sig = ""
+        dup_verify_count = 0
         last_content = ""
         self.journal.emit(
             "loop_start",
@@ -122,11 +160,12 @@ class NativeAgentEngine:
                 active_tools = tools_for_names({"finish"})
             elif self.lcfg.hard_phase_mask:
                 allowed = set(_PHASE_ALLOWED_TOOLS.get(phase, set()))
-                if phase in (PHASE_IMPLEMENT, PHASE_VERIFY_REPAIR) and phase_turns >= 2:
+                if phase in (PHASE_IMPLEMENT, PHASE_VERIFY_REPAIR) and phase_turns >= 2 and not allow_read_next_turn:
                     allowed.discard("read_file")
                 active_tools = tools_for_names(allowed)
             else:
                 active_tools = TOOL_SCHEMAS
+            allow_read_next_turn = False
             active_names = [((t.get("function") or {}).get("name") or "") for t in active_tools]
             active_name_set = set(active_names)
 
@@ -237,6 +276,8 @@ class NativeAgentEngine:
                 res = runtime.execute(tc.name, args)
                 if not res.is_read_only:
                     all_read_only = False
+                if tc.name == "edit_file" and res.output.startswith("ERROR:"):
+                    allow_read_next_turn = True
                 messages.append(
                     {
                         "role": "tool",
@@ -250,9 +291,14 @@ class NativeAgentEngine:
                     phase=phase,
                     turn=turn,
                     tool=tc.name,
+                    args_summary=_summarize_tool_args(tc.name, args),
                     phase_hint=res.phase_hint,
                     out_len=len(res.output),
+                    out_preview=res.output[:240],
                     gate_passed=res.gate_decision.passed if res.gate_decision else None,
+                    failed_gates=res.gate_decision.failed_gates if res.gate_decision else None,
+                    gate_summary=res.gate_decision.summary if res.gate_decision else None,
+                    gate_mode=res.gate_decision.details.get("mode") if res.gate_decision else None,
                 )
                 if res.phase_hint and _PHASE_ORDER.get(res.phase_hint, 0) > _PHASE_ORDER.get(phase, 0):
                     old_phase = phase
@@ -261,6 +307,8 @@ class NativeAgentEngine:
                     self.journal.emit("phase_transition", from_phase=old_phase, to_phase=phase, turn=turn, reason="tool")
                 if res.gate_decision is not None:
                     if res.gate_decision.passed:
+                        dup_verify_count = 0
+                        last_verify_sig = ""
                         force_finish_only = True
                         nudge = (
                             "[Loop Controller] ALL 4 GATES PASSED! Only `finish` is enabled now. "
@@ -272,6 +320,44 @@ class NativeAgentEngine:
                             "[Loop Controller] Only the speedup/reduction gate failed (headroom too small). "
                             "Only `finish` is enabled now. Call `finish(action='abandon', op=..., reason=..., cited_memory_ids=[...])`."
                         )
+                    else:
+                        sig = f"{res.gate_decision.failed_gates}|{res.gate_decision.summary}|{res.output[:300]}"
+                        if sig == last_verify_sig:
+                            dup_verify_count += 1
+                        else:
+                            last_verify_sig = sig
+                            dup_verify_count = 1
+                        if dup_verify_count == 3:
+                            allow_read_next_turn = True
+                            self.journal.emit(
+                                "stuck_loop_warn",
+                                phase=phase,
+                                turn=turn,
+                                dup_count=dup_verify_count,
+                                failed_gates=res.gate_decision.failed_gates,
+                                summary=res.gate_decision.summary,
+                            )
+                            nudge = (
+                                "[Loop Controller] Stuck-loop warning: `run_verify` returned the exact same failure "
+                                f"3 times in a row ({res.gate_decision.summary}). `read_file` is unlocked for 1 turn so "
+                                "you can inspect exact source lines. Change your root approach now; one more identical "
+                                "failure will force `finish(action='abandon', ...)`."
+                            )
+                        elif dup_verify_count >= 4:
+                            force_finish_only = True
+                            self.journal.emit(
+                                "stuck_loop_break",
+                                phase=phase,
+                                turn=turn,
+                                dup_count=dup_verify_count,
+                                failed_gates=res.gate_decision.failed_gates,
+                                summary=res.gate_decision.summary,
+                            )
+                            nudge = (
+                                "[Loop Controller] Stuck-loop breaker triggered: `run_verify` failed identically "
+                                f"{dup_verify_count} times ({res.gate_decision.summary}). Only `finish` is enabled now. "
+                                "Call `finish(action='abandon', op=..., reason=...)` with what blocked verification."
+                            )
                 if res.finish_card is not None:
                     finished_card = res.finish_card
 

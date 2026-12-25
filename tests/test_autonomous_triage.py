@@ -327,3 +327,142 @@ def test_loop_auto_records_abandon_fact_into_empty_memory(tmp_path: Path):
     facts = MemoryStore(mem_root).load_kind("fact")
     assert len(facts) == 1
     assert "measured launch-bound flat 99us" in facts[0]["summary"]
+
+
+def test_edit_file_error_unlocks_read_file_for_one_turn(tmp_path: Path):
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "op.py").write_text("REAL_LINE = 42\n", encoding="utf-8")
+    _init_repo(ws)
+
+    seen_tool_sets: list[set[str]] = []
+
+    class RecordingProvider(ScriptedProvider):
+        def complete(self, messages, tools):
+            seen_tool_sets.append({t["function"]["name"] for t in tools})
+            return super().complete(messages, tools)
+
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake",
+            model="m",
+            triage_max_turns=1,
+            probe_max_turns=1,
+            implement_max_turns=6,
+            verify_max_turns=4,
+            hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    prov = RecordingProvider(
+        [
+            # Turn 1 (TRIAGE -> PROBE)
+            LLMResponse(tool_calls=[ToolCall("1", "list_files", "{}")]),
+            # Turn 2 (PROBE -> IMPLEMENT)
+            LLMResponse(tool_calls=[ToolCall("2", "git_diff", "{}")]),
+            # Turn 3 (IMPLEMENT pt=0: read_file allowed)
+            LLMResponse(tool_calls=[ToolCall("3", "git_diff", "{}")]),
+            # Turn 4 (IMPLEMENT pt=1: read_file allowed)
+            LLMResponse(tool_calls=[ToolCall("4", "git_diff", "{}")]),
+            # Turn 5 (IMPLEMENT pt=2: read_file MASKED OUT) -> edit_file ERROR triggers 1-turn unlock
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        "5",
+                        "edit_file",
+                        json.dumps({"path": "vllm_ascend/op.py", "old_text": "NOPE", "new_text": "YES"}),
+                    )
+                ]
+            ),
+            # Turn 6 (IMPLEMENT pt=3: read_file UNLOCKED for 1 turn)
+            LLMResponse(tool_calls=[ToolCall("6", "read_file", json.dumps({"path": "vllm_ascend/op.py"}))]),
+            # Turn 7 (IMPLEMENT pt=4: read_file MASKED OUT again)
+            LLMResponse(tool_calls=[ToolCall("7", "finish", json.dumps({"action": "abandon", "op": "op", "reason": "done"}))]),
+        ]
+    )
+    eng = NativeAgentEngine(cfg, provider=prov, sandbox=SandboxRunner(cfg.sandbox, cfg.gates, cfg.hw, mock_fn=lambda _w: (0, "")))
+    reply = eng.propose(ws, "Go")
+    assert reply.returncode == 0
+    assert "read_file" in seen_tool_sets[3]
+    assert "read_file" not in seen_tool_sets[4]
+    assert "read_file" in seen_tool_sets[5]
+    assert "read_file" not in seen_tool_sets[6]
+
+
+def test_duplicate_run_verify_triggers_stuck_loop_breaker_and_journal_details(tmp_path: Path):
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "op.py").write_text("X = 1\n", encoding="utf-8")
+    _init_repo(ws)
+
+    seen_tool_sets: list[set[str]] = []
+
+    class RecordingProvider(ScriptedProvider):
+        def complete(self, messages, tools):
+            seen_tool_sets.append({t["function"]["name"] for t in tools})
+            return super().complete(messages, tools)
+
+    def mock_sandbox(_w: Path):
+        return 1, "ModuleNotFoundError: bad verify script\n"
+
+    journal = tmp_path / "runs" / "events.jsonl"
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake",
+            model="m",
+            triage_max_turns=1,
+            probe_max_turns=1,
+            implement_max_turns=6,
+            verify_max_turns=10,
+            hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    sb = SandboxRunner(cfg.sandbox, cfg.gates, cfg.hw, mock_fn=mock_sandbox)
+    prov = RecordingProvider(
+        [
+            # Turn 1 (TRIAGE): write verify script
+            LLMResponse(tool_calls=[ToolCall("1", "write_file", json.dumps({"path": ".op_agent/verify.py", "content": "x\n"}))]),
+            # Turn 2 (PROBE): write engine file -> moves to IMPLEMENT
+            LLMResponse(tool_calls=[ToolCall("2", "write_file", json.dumps({"path": "vllm_ascend/op.py", "content": "X = 2\n"}))]),
+            # Turn 3 (IMPLEMENT): run_verify #1 -> VERIFY_REPAIR (dup=1)
+            LLMResponse(tool_calls=[ToolCall("3", "run_verify", "{}")]),
+            # Turn 4 (VERIFY_REPAIR): run_verify #2 (dup=2)
+            LLMResponse(tool_calls=[ToolCall("4", "run_verify", "{}")]),
+            # Turn 5 (VERIFY_REPAIR): run_verify #3 (dup=3) -> warn + unlock read_file
+            LLMResponse(tool_calls=[ToolCall("5", "run_verify", "{}")]),
+            # Turn 6 (VERIFY_REPAIR): read_file unlocked; run_verify #4 (dup=4) -> force finish only
+            LLMResponse(tool_calls=[ToolCall("6", "run_verify", "{}")]),
+            # Turn 7: ONLY finish enabled
+            LLMResponse(tool_calls=[ToolCall("7", "finish", json.dumps({"action": "abandon", "op": "op", "reason": "stuck"}))]),
+        ]
+    )
+    eng = NativeAgentEngine(cfg, provider=prov, sandbox=sb, journal_path=journal)
+    reply = eng.propose(ws, "Go")
+    assert reply.returncode == 0
+    assert reply.card["action"] == "abandon"
+    assert "read_file" in seen_tool_sets[5]
+    assert seen_tool_sets[6] == {"finish"}
+
+    events = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines() if line.strip()]
+    ev_names = [e["event"] for e in events]
+    assert "stuck_loop_warn" in ev_names
+    assert "stuck_loop_break" in ev_names
+    ver_calls = [e for e in events if e["event"] == "tool_call" and e["tool"] == "run_verify"]
+    assert ver_calls
+    assert ver_calls[0]["failed_gates"] == ["compile"]
+    assert "exited with code 1" in ver_calls[0]["gate_summary"]
+    assert "run_verify" in ver_calls[0]["out_preview"]
+    wf_calls = [e for e in events if e["event"] == "tool_call" and e["tool"] == "write_file"]
+    assert ".op_agent/verify.py" in wf_calls[0]["args_summary"]
+
