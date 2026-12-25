@@ -57,13 +57,19 @@ class CodexDriver:
 
     def _run_local(self, workspace: Path, brief_text: str) -> CodexReply:
         with tempfile.TemporaryDirectory(prefix="rsi-op-codex-") as td:
-            last_msg = Path(td) / "last.txt"
+            td_path = Path(td)
+            last_msg = td_path / "last.txt"
+            env = dict(os.environ)
+            if self.cfg.codex_config:
+                shutil.copyfile(self.cfg.codex_config, td_path / "config.toml")
+                env["CODEX_HOME"] = str(td_path)
             cmd_str = self.cfg.cmd.format(last_msg=str(last_msg))
             try:
                 p = subprocess.run(
                     shlex.split(cmd_str, posix=(os.name != "nt")),
                     input=brief_text,
                     cwd=workspace,
+                    env=env,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",

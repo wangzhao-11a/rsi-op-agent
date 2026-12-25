@@ -3,13 +3,29 @@ from __future__ import annotations
 
 REPORT_PREFIX = "OP_AGENT_REPORT_JSON: "
 
-HARNESS_SOURCE = '''"""Read-only helper mounted into sandbox runs for .op_agent/verify.py."""
+HARNESS_SOURCE = '''"""Read-only helper mounted into sandbox runs for .op_agent/verify.py (NVIDIA CUDA & Ascend NPU)."""
 from __future__ import annotations
 
 import json
-import sys
 
 REPORT_PREFIX = "OP_AGENT_REPORT_JSON: "
+
+
+def _get_backend():
+    import torch
+
+    try:
+        import torch_npu  # noqa: F401
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            return "npu", torch.npu
+    except Exception:
+        pass
+    return "cuda", torch.cuda
+
+
+def get_device_name() -> str:
+    dev, _ = _get_backend()
+    return dev
 
 
 def emit_report(report: dict) -> None:
@@ -35,54 +51,65 @@ def check_accuracy_tensors(ref, out, tol_cos: float = 0.99999, check_lm_head_top
 
 
 def bench_cold_pool_cuda_graph(fns, warmup: int = 3, rep: int = 15) -> float:
-    """Return median microseconds per call across distinct weight buffers in a CUDA Graph."""
-    import torch
+    """Return median microseconds per call across distinct weight buffers in a CUDA/NPU Graph."""
+    dev, backend = _get_backend()
+    graph_cls = backend.NPUGraph if dev == "npu" else backend.CUDAGraph
 
     for _ in range(warmup):
         for fn in fns:
             fn()
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    backend.synchronize()
+    g = graph_cls()
+    with backend.graph(g):
         for fn in fns:
             fn()
-    torch.cuda.synchronize()
-    s = torch.cuda.Event(enable_timing=True)
-    e = torch.cuda.Event(enable_timing=True)
+    backend.synchronize()
+    s = backend.Event(enable_timing=True)
+    e = backend.Event(enable_timing=True)
     ts = []
     for _ in range(rep):
         s.record()
         g.replay()
         e.record()
-        torch.cuda.synchronize()
+        backend.synchronize()
         ts.append(s.elapsed_time(e) * 1000.0 / len(fns))
     ts.sort()
     return ts[len(ts) // 2]
 
 
+bench_cold_pool_graph = bench_cold_pool_cuda_graph
+
+
 def check_cuda_graph_exact(eager_out, capture_fn) -> bool:
     import torch
 
+    dev, backend = _get_backend()
+    graph_cls = backend.NPUGraph if dev == "npu" else backend.CUDAGraph
+
     _ = capture_fn()
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    backend.synchronize()
+    g = graph_cls()
+    with backend.graph(g):
         graph_out = capture_fn()
     graph_out.zero_()
-    torch.cuda.synchronize()
+    backend.synchronize()
     g.replay()
-    torch.cuda.synchronize()
+    backend.synchronize()
     return bool(torch.equal(eager_out, graph_out))
+
+
+check_graph_exact = check_cuda_graph_exact
 
 
 def make_cold_pool(shape, dtype, min_mb: float = 96.0, scale: float = 0.02):
     import torch
 
+    dev, _ = _get_backend()
     elem_sz = torch.tensor([], dtype=dtype).element_size()
     numel = 1
     for d in shape:
         numel *= int(d)
     bytes_one = numel * elem_sz
     n = max(4, min(512, int((min_mb * 1e6) // max(1, bytes_one)) + 1))
-    return [torch.randn(shape, device="cuda", dtype=dtype) * scale for _ in range(n)], (n * bytes_one / 1e6)
+    return [torch.randn(shape, device=dev, dtype=dtype) * scale for _ in range(n)], (n * bytes_one / 1e6)
 '''

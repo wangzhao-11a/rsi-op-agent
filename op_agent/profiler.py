@@ -22,6 +22,14 @@ DEFAULT_RULES: list[tuple[str, str]] = [
     ("GDN_attn", r"delta_rule|gdn|causal_conv1d|fused_recurrent_gated"),
     ("QSA_attn", r"qsa"),
     ("MoE_glue", r"silu_mul_quant|ep_scatter|ep_gather|per_token_group_quant|topkgating|topk_gating|count_expert"),
+    ("Ascend_hc", r"hc_fused|hc_down|hc_up|hc_combine|hc_gate"),
+    ("Ascend_qsa", r"gbsa|lightning_indexer|prepare_qli|qsa_compressed|qsa_hisparse"),
+    ("Ascend_gdn", r"fused_gdn|gdn_layer_norm|gated_delta"),
+    ("Ascend_moe", r"grouped_matmul|moe_gate_add|moe_init_routing|moe_token_unpermute|swiglu_quant"),
+    ("Ascend_matmul", r"aclnnmm|aclnnmatmul|aclnnbmm|matmul_all_reduce|quant_matmul|weight_quant"),
+    ("Ascend_comm", r"hccl|all_reduce|all_gather|reduce_scatter|all_to_all"),
+    ("Ascend_norm", r"rmsnorm|addrmsnorm|layernorm|rope|mrope"),
+    ("Ascend_triton", r"triton_"),
 ]
 
 

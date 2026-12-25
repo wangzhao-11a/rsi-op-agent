@@ -52,6 +52,7 @@ class SandboxConfig(BaseModel):
     extra_args: list[str] = Field(
         default_factory=lambda: ["--gpus", "all", "--ipc=host", "-e", "PYTHONDONTWRITEBYTECODE=1"]
     )
+    extra_env: dict[str, str] = Field(default_factory=dict)
     python_bin: str = "python3"
     timeout_s: float = Field(default=300.0, gt=0)
     lock_file: str = ".op_agent_device.lock"

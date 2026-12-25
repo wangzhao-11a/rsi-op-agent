@@ -377,15 +377,31 @@ class SandboxRunner:
 
     def _run_local(self, workspace: Path, verify_path: Path) -> tuple[int, str]:
         with tempfile.TemporaryDirectory(prefix="op-agent-harness-") as td:
-            self._write_harness(Path(td))
+            td_path = Path(td)
+            self._write_harness(td_path)
+            existing_pp = os.environ.get("PYTHONPATH", "")
+            if self.cfg.overlay_packages:
+                overlay_script = td_path / "_overlay_exec.py"
+                overlay_script.write_text(OVERLAY_EXEC_SOURCE, encoding="utf-8")
+                pp_parts = [td]
+                cmd = [self.cfg.python_bin, str(overlay_script), "--work-root", str(workspace)]
+                for pkg in self.cfg.overlay_packages:
+                    cmd.extend(["--overlay", pkg])
+                cmd.extend(["--", str(verify_path)])
+            else:
+                pp_parts = [td, str(workspace)]
+                cmd = [self.cfg.python_bin, str(verify_path)]
+            if existing_pp:
+                pp_parts.append(existing_pp)
             env = {
                 **os.environ,
+                **self.cfg.extra_env,
                 "PYTHONDONTWRITEBYTECODE": "1",
-                "PYTHONPATH": os.pathsep.join([td, str(workspace), os.environ.get("PYTHONPATH", "")]).strip(os.pathsep),
+                "PYTHONPATH": os.pathsep.join(pp_parts),
             }
             try:
                 p = subprocess.run(
-                    [self.cfg.python_bin, str(verify_path)],
+                    cmd,
                     cwd=workspace,
                     env=env,
                     capture_output=True,
