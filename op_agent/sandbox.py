@@ -15,6 +15,70 @@ from .backends import HardwareProfile
 from .config import GateThresholds, SandboxConfig
 from .verify_templates import HARNESS_SOURCE, REPORT_PREFIX
 
+OVERLAY_EXEC_SOURCE = '''"""Overlay workspace package files onto installed site-packages without shadowing binaries."""
+from __future__ import annotations
+
+import argparse
+import filecmp
+import importlib.util
+import os
+import shutil
+import sys
+from pathlib import Path
+
+
+def overlay_directory(src_dir: Path, dst_dir: Path) -> list[str]:
+    copied: list[str] = []
+    if not src_dir.is_dir():
+        return copied
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        root_p = Path(root)
+        for fname in files:
+            if fname.endswith(".pyc"):
+                continue
+            s = root_p / fname
+            rel = s.relative_to(src_dir)
+            d = dst_dir / rel
+            if not d.exists() or not filecmp.cmp(s, d, shallow=False):
+                d.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(s, d)
+                copied.append(rel.as_posix())
+                if fname.endswith(".py"):
+                    stem = d.stem
+                    pycache = d.parent / "__pycache__"
+                    if pycache.is_dir():
+                        for pyc in pycache.glob(f"{stem}.*.pyc"):
+                            pyc.unlink(missing_ok=True)
+                        (pycache / f"{stem}.pyc").unlink(missing_ok=True)
+    return copied
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--overlay", action="append", default=[])
+    ap.add_argument("--work-root", default="/work")
+    ap.add_argument("target")
+    args = ap.parse_args(argv)
+    work_root = Path(args.work_root)
+    for pkg in args.overlay:
+        src = work_root / pkg
+        if not src.is_dir():
+            continue
+        spec = importlib.util.find_spec(pkg)
+        if spec is None or not spec.submodule_search_locations:
+            raise RuntimeError(f"Cannot locate installed package {pkg!r} for overlay")
+        dst = Path(next(iter(spec.submodule_search_locations)))
+        copied = overlay_directory(src, dst)
+        print(f"op-agent overlay {pkg}: {len(copied)} file(s) updated", flush=True)
+    os.execv(sys.executable, [sys.executable, args.target])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
 
 class DeviceLock:
     """Cross-platform exclusive file lock preventing concurrent GPU/NPU runs."""
@@ -337,16 +401,28 @@ class SandboxRunner:
     def _run_docker(self, workspace: Path, verify_script_rel: str) -> tuple[int, str]:
         cname = f"rsi-op-verify-{uuid.uuid4().hex[:8]}"
         with tempfile.TemporaryDirectory(prefix="op-agent-harness-") as td:
-            self._write_harness(Path(td))
+            td_path = Path(td)
+            self._write_harness(td_path)
+            target = f"/work/{verify_script_rel}"
+            if self.cfg.overlay_packages:
+                (td_path / "_overlay_exec.py").write_text(OVERLAY_EXEC_SOURCE, encoding="utf-8")
+                py_path = "/harness"
+                exec_args = ["/harness/_overlay_exec.py"]
+                for pkg in self.cfg.overlay_packages:
+                    exec_args.extend(["--overlay", pkg])
+                exec_args.extend(["--", target])
+            else:
+                py_path = "/harness:/work"
+                exec_args = [target]
             cmd = [
                 "docker", "run", "--rm", "--name", cname,
                 *self.cfg.extra_args,
                 "-v", f"{workspace}:/work:ro",
                 "-v", f"{td}:/harness:ro",
-                "-e", "PYTHONPATH=/harness:/work",
+                "-e", f"PYTHONPATH={py_path}",
                 "--entrypoint", self.cfg.python_bin,
                 self.cfg.docker_image,
-                f"/work/{verify_script_rel}",
+                *exec_args,
             ]
             try:
                 p = subprocess.run(

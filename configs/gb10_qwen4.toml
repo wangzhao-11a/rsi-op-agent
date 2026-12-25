@@ -22,6 +22,7 @@ max_hypotheses = 3
 [sandbox]
 mode = "docker"
 docker_image = "vllm/vllm-openai:qwen4"
+overlay_packages = ["vllm"]
 extra_args = ["--gpus", "all", "--ipc=host", "-e", "PYTHONDONTWRITEBYTECODE=1"]
 python_bin = "python3"
 timeout_s = 300

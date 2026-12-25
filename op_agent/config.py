@@ -48,6 +48,7 @@ class CodexConfig(BaseModel):
 class SandboxConfig(BaseModel):
     mode: Literal["docker", "local", "mock"] = "docker"
     docker_image: str = "vllm/vllm-openai:qwen4"
+    overlay_packages: list[str] = Field(default_factory=list)
     extra_args: list[str] = Field(
         default_factory=lambda: ["--gpus", "all", "--ipc=host", "-e", "PYTHONDONTWRITEBYTECODE=1"]
     )

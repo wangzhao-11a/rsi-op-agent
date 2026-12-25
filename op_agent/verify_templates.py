@@ -63,9 +63,13 @@ def bench_cold_pool_cuda_graph(fns, warmup: int = 3, rep: int = 15) -> float:
 def check_cuda_graph_exact(eager_out, capture_fn) -> bool:
     import torch
 
+    _ = capture_fn()
+    torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         graph_out = capture_fn()
+    graph_out.zero_()
+    torch.cuda.synchronize()
     g.replay()
     torch.cuda.synchronize()
     return bool(torch.equal(eager_out, graph_out))
@@ -79,6 +83,6 @@ def make_cold_pool(shape, dtype, min_mb: float = 96.0, scale: float = 0.02):
     for d in shape:
         numel *= int(d)
     bytes_one = numel * elem_sz
-    n = max(4, min(64, int((min_mb * 1e6) // max(1, bytes_one)) + 1))
+    n = max(4, min(512, int((min_mb * 1e6) // max(1, bytes_one)) + 1))
     return [torch.randn(shape, device="cuda", dtype=dtype) * scale for _ in range(n)], (n * bytes_one / 1e6)
 '''
