@@ -1,0 +1,329 @@
+import json
+import subprocess
+from pathlib import Path
+
+from op_agent.agent_loop import (
+    LLMResponse,
+    NativeAgentEngine,
+    ScriptedProvider,
+    ToolCall,
+)
+from op_agent.backends import get_profile
+from op_agent.config import (
+    AgentConfig,
+    AgentLoopConfig,
+    CodexConfig,
+    EngineConfig,
+    GateThresholds,
+    HardwareConfig,
+    MemoryConfig,
+    ProfilerConfig,
+    SandboxConfig,
+)
+from op_agent.loop import OpAgentLoop
+from op_agent.memory import MemoryStore
+from op_agent.profiler import TraceQueryIndex, analyze_trace_events, render_roofline_markdown
+from op_agent.sandbox import SandboxRunner, evaluate_gates
+from op_agent.verify_templates import REPORT_PREFIX
+
+
+def _init_repo(ws: Path) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+
+def _sample_ascend_trace() -> list[dict]:
+    return [
+        # Step 1 compute + MEMCPY_ASYNC gap + host python_function inside gap + MODEL_EXECUTE
+        {"ph": "X", "name": "fused_gdn_gating_kernel", "ts": 1000, "dur": 100, "args": {"Task Type": "AI_VECTOR_CORE", "Physic Stream Id": 3}},
+        {"ph": "X", "name": "prepare_gdn_metadata", "cat": "python_function", "ts": 1120, "dur": 1150, "args": {}},
+        {"ph": "X", "name": "aclrtMemcpyAsync", "cat": "cpu_op", "ts": 1200, "dur": 900, "args": {}},
+        {"ph": "X", "name": "MEMCPY_ASYNC", "ts": 2300, "dur": 50, "args": {"Task Type": "SDMA_SQE", "Physic Stream Id": 3}},
+        {"ph": "X", "name": "MODEL_EXECUTE", "ts": 2950, "dur": 200, "args": {"Task Type": "MODEL_EXECUTE", "Physic Stream Id": 3}},
+        {"ph": "X", "name": "aclnnGroupedMatmulWeightNz", "ts": 3000, "dur": 300, "args": {"Task Type": "MIX_AIC", "Physic Stream Id": 3}},
+        {"ph": "X", "name": "EVENT WAIT", "ts": 3300, "dur": 20, "args": {"Task Type": "EVENT WAIT", "Physic Stream Id": 3}},
+        {"ph": "X", "name": "HCCLAllReduce", "ts": 3320, "dur": 150, "args": {"Task Type": "COMMUNICATION", "Physic Stream Id": 45}},
+    ]
+
+
+def test_profiler_gap_breakdown_and_trace_query_index(tmp_path: Path):
+    events = _sample_ascend_trace()
+    hw = get_profile("ascend-910b")
+    rep = analyze_trace_events(events, hw=hw, anchor_regex=None)
+
+    assert rep.idle_pct > 50.0
+    assert rep.gap_buckets["ge_1ms"]["count"] == 1
+    assert rep.gap_buckets["100_1000us"]["count"] == 1
+    assert rep.runtime_stats["memcpy"]["count"] == 1
+    assert rep.runtime_stats["event_wait"]["count"] == 1
+    assert rep.runtime_stats["comm"]["count"] == 1
+    assert rep.runtime_stats["graph_exec"]["count"] == 1
+    pair_names = {(p["before"], p["after"]) for p in rep.top_gap_pairs}
+    assert ("fused_gdn_gating_kernel", "MEMCPY_ASYNC") in pair_names
+    assert ("MEMCPY_ASYNC", "MODEL_EXECUTE") in pair_names
+
+    md = render_roofline_markdown(rep)
+    assert "Top 12 空泡对" in md
+    assert "MEMCPY_ASYNC" in md
+    assert "device_busy_ms" in md
+    assert "idle_gap_ms" in md
+
+    trace_file = tmp_path / "trace_view.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+    idx = TraceQueryIndex(trace_file, hw=hw, anchor_regex=None)
+
+    s_out = idx.query("summary")
+    assert "idle_pct" in s_out
+    assert "runtime_stats" in s_out
+
+    g_out = idx.query("top_gaps", min_gap_us=50.0)
+    assert "fused_gdn_gating_kernel" in g_out
+    assert "MEMCPY_ASYNC" in g_out
+
+    ctx_out = idx.query("gap_context", before="fused_gdn", after="MEMCPY_ASYNC", min_gap_us=500.0)
+    assert "prepare_gdn_metadata" in ctx_out
+    assert "aclrtMemcpyAsync" in ctx_out
+
+    tk_out = idx.query("top_kernels", limit=5)
+    assert "aclnnGroupedMatmulWeightNz" in tk_out
+
+    se_out = idx.query("search_events", pattern="Memcpy", cat="cpu_op")
+    assert "aclrtMemcpyAsync" in se_out
+
+
+def test_framework_mode_and_structural_reduction():
+    hw = get_profile("ascend-910b")
+    th = GateThresholds()
+
+    # Pass without 384MB cold pool using exact_match + host wall speedup
+    dec = evaluate_gates(
+        {
+            "mode": "framework",
+            "primary_m": 1,
+            "jit_warnings": 0,
+            "cases": [
+                {
+                    "m": 1,
+                    "exact_match": True,
+                    "graph_ok": True,
+                    "first_ms": 1.2,
+                    "steady_ms": 1.0,
+                    "baseline_ms": 1.3,
+                    "host_wall_ms": 1.1,
+                    "baseline_host_ms": 1.4,
+                    "sync_count": 0,
+                    "baseline_sync_count": 2,
+                }
+            ],
+        },
+        th,
+        hw,
+    )
+    assert dec.passed, dec.summary
+    assert dec.details["mode"] == "framework"
+
+    # Pass via strict structural bubble reduction even when speedup < 1.05x
+    dec_struct = evaluate_gates(
+        {
+            "mode": "framework",
+            "primary_m": 1,
+            "jit_warnings": 0,
+            "sync_count": 0,
+            "baseline_sync_count": 1,
+            "cases": [
+                {"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 1.0, "steady_ms": 1.0, "baseline_ms": 1.01}
+            ],
+        },
+        th,
+        hw,
+    )
+    assert dec_struct.passed, dec_struct.summary
+    assert dec_struct.details["structural_reduction"] is True
+
+    # Fail when framework mode breaks graph or regresses
+    dec_bad = evaluate_gates(
+        {
+            "mode": "framework",
+            "primary_m": 1,
+            "jit_warnings": 0,
+            "graph_breaks": 2,
+            "baseline_graph_breaks": 0,
+            "cases": [
+                {"m": 1, "exact_match": True, "graph_ok": False, "first_ms": 1.0, "steady_ms": 1.2, "baseline_ms": 1.0}
+            ],
+        },
+        th,
+        hw,
+    )
+    assert not dec_bad.passed
+    assert "graph" in dec_bad.failed_gates
+    assert "bubble_regression" in dec_bad.failed_gates
+    assert "multi_m_regression" in dec_bad.failed_gates
+
+
+def test_bubble_regression_guard_blocks_fast_kernel_with_host_overhead():
+    hw = get_profile("ascend-910b")
+    th = GateThresholds(max_host_regression_ratio=1.05)
+
+    dec = evaluate_gates(
+        {
+            "mode": "kernel",
+            "real_layout_tested": True,
+            "pool_mb": 400.0,
+            "primary_m": 1,
+            "jit_warnings": 0,
+            "cases": [
+                {
+                    "m": 1,
+                    "cos": 1.0,
+                    "max_abs_diff": 0.0,
+                    "graph_ok": True,
+                    "first_ms": 0.3,
+                    "steady_ms": 0.2,
+                    "baseline_ms": 0.4,
+                    "host_wall_ms": 0.55,
+                    "baseline_host_ms": 0.45,
+                    "sync_count": 1,
+                    "baseline_sync_count": 0,
+                }
+            ],
+        },
+        th,
+        hw,
+    )
+    assert not dec.passed
+    assert "bubble_regression" in dec.failed_gates
+    assert not dec.fatal_headroom
+
+
+def test_native_engine_query_trace_phase_mask_and_framework_submit(tmp_path: Path):
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "runner.py").write_text("SYNC = True\n", encoding="utf-8")
+    _init_repo(ws)
+
+    trace_file = tmp_path / "trace_view.json"
+    trace_file.write_text(json.dumps({"traceEvents": _sample_ascend_trace()}), encoding="utf-8")
+
+    def mock_sandbox(_w: Path):
+        rep = {
+            "mode": "framework",
+            "primary_m": 1,
+            "jit_warnings": 0,
+            "sync_count": 0,
+            "baseline_sync_count": 1,
+            "cases": [
+                {
+                    "m": 1,
+                    "exact_match": True,
+                    "graph_ok": True,
+                    "first_ms": 0.8,
+                    "steady_ms": 0.7,
+                    "baseline_ms": 1.0,
+                    "host_wall_ms": 0.72,
+                    "baseline_host_ms": 1.05,
+                }
+            ],
+        }
+        return 0, REPORT_PREFIX + json.dumps(rep)
+
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake",
+            model="m",
+            triage_max_turns=1,
+            probe_max_turns=1,
+            implement_max_turns=4,
+            verify_max_turns=4,
+            hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        profiler=ProfilerConfig(trace_path=str(trace_file), anchor_regex=""),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    sb = SandboxRunner(cfg.sandbox, cfg.gates, cfg.hw, mock_fn=mock_sandbox)
+    prov = ScriptedProvider(
+        [
+            # TRIAGE: query_trace allowed
+            LLMResponse(tool_calls=[ToolCall("1", "query_trace", json.dumps({"action": "top_gaps"}))]),
+            # PROBE: query_trace still allowed
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        "2",
+                        "query_trace",
+                        json.dumps({"action": "gap_context", "before": "fused_gdn", "after": "MEMCPY_ASYNC"}),
+                    )
+                ]
+            ),
+            # IMPLEMENT: query_trace MUST be blocked
+            LLMResponse(tool_calls=[ToolCall("3", "query_trace", json.dumps({"action": "summary"}))]),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        "4",
+                        "edit_file",
+                        json.dumps({"path": "vllm_ascend/runner.py", "old_text": "SYNC = True", "new_text": "SYNC = False"}),
+                    ),
+                    ToolCall("5", "write_file", json.dumps({"path": ".op_agent/verify.py", "content": "pass\n"})),
+                ]
+            ),
+            LLMResponse(tool_calls=[ToolCall("6", "run_verify", "{}")]),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        "7",
+                        "finish",
+                        json.dumps({"action": "submit", "id": "rm-sync", "op": "runner_sync", "hypothesis": "drop sync"}),
+                    )
+                ]
+            ),
+        ]
+    )
+    eng = NativeAgentEngine(cfg, provider=prov, sandbox=sb)
+    reply = eng.propose(ws, "Optimize end-to-end latency.")
+    assert reply.returncode == 0
+    assert reply.card["id"] == "rm-sync"
+    assert any("MEMCPY_ASYNC" in str(m.get("content") or "") for m in prov.calls[1])
+    assert any("prepare_gdn_metadata" in str(m.get("content") or "") for m in prov.calls[2])
+    assert any("tool 'query_trace' is disabled in phase IMPLEMENT" in str(m.get("content") or "") for m in prov.calls[3])
+
+
+def test_loop_auto_records_abandon_fact_into_empty_memory(tmp_path: Path):
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "a.py").write_text("X = 1\n", encoding="utf-8")
+    _init_repo(ws)
+
+    class AbandonDriver:
+        def propose(self, _ws, _brief):
+            from op_agent.codex import CodexReply
+
+            return CodexReply(
+                returncode=0,
+                last_message="",
+                card={"action": "abandon", "op": "demo_op", "reason": "measured launch-bound flat 99us"},
+            )
+
+    mem_root = tmp_path / "empty_mem"
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        memory=MemoryConfig(root=str(mem_root)),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    loop = OpAgentLoop(cfg, driver=AbandonDriver())
+    res = loop.run(ws)
+    assert res.status == "no_change"
+    facts = MemoryStore(mem_root).load_kind("fact")
+    assert len(facts) == 1
+    assert "measured launch-bound flat 99us" in facts[0]["summary"]

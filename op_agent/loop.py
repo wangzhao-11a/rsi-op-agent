@@ -14,7 +14,7 @@ from .codex import CodexDriver, ReplayCodexDriver
 from .config import AgentConfig
 from .memory import MemoryStore, ingest_rsi_ledger
 from .openai_driver import OpenAIAgentDriver
-from .sandbox import GateDecision, SandboxRunner
+from .sandbox import DeviceLock, GateDecision, SandboxRunner
 
 
 def _git(workspace: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -119,6 +119,18 @@ class OpAgentLoop:
         pcfg = self.cfg.profiler
         if pcfg.report_path and Path(pcfg.report_path).exists():
             return Path(pcfg.report_path).read_text(encoding="utf-8")
+        if pcfg.trace_path and not Path(pcfg.trace_path).exists() and pcfg.capture_cmd.strip():
+            with DeviceLock(self.cfg.sandbox.lock_file):
+                subprocess.run(
+                    pcfg.capture_cmd,
+                    shell=True,
+                    check=False,
+                    timeout=pcfg.capture_timeout_s,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
         if pcfg.trace_path and Path(pcfg.trace_path).exists():
             rep = profiler.analyze_trace_file(
                 pcfg.trace_path,
@@ -217,6 +229,13 @@ class OpAgentLoop:
                     step_rec["outcome"] = "abandon"
                     step_rec["reason"] = reason
                     trajectory.append(step_rec)
+                    if card.get("action") == "abandon" and card.get("reason"):
+                        self.memory.add(
+                            "fact",
+                            scope={**base_scope, "op": current_op},
+                            summary=f"自主放弃诊断 ({current_op or 'unknown'}): {str(reason)[:400]}",
+                            evidence={"source": "agent_abandon", "expected": card.get("expected", "")},
+                        )
                     _reset_workspace(ws, verify_rel)
                     if h_idx == 1 and it == 1 and not engine_changed:
                         res = LoopResult(status="no_change", trajectory=trajectory, ingested=ingested)

@@ -112,4 +112,36 @@ def make_cold_pool(shape, dtype, min_mb: float = 96.0, scale: float = 0.02):
     bytes_one = numel * elem_sz
     n = max(4, min(512, int((min_mb * 1e6) // max(1, bytes_one)) + 1))
     return [torch.randn(shape, device=dev, dtype=dtype) * scale for _ in range(n)], (n * bytes_one / 1e6)
+
+
+def bench_host_wall(fn, warmup: int = 3, rep: int = 15, sync_after: bool = True) -> float:
+    """Return median end-to-end host wall-clock time in microseconds (us), including Python glue and optional sync."""
+    import time
+
+    _, backend = _get_backend()
+    for _ in range(warmup):
+        fn()
+        if sync_after:
+            backend.synchronize()
+    ts = []
+    for _ in range(rep):
+        t0 = time.perf_counter()
+        fn()
+        if sync_after:
+            backend.synchronize()
+        ts.append((time.perf_counter() - t0) * 1e6)
+    ts.sort()
+    return ts[len(ts) // 2]
+
+
+def bench_e2e_pair(base_fn, cand_fn, warmup: int = 3, rep: int = 15, sync_after: bool = True) -> dict:
+    """Measure paired baseline vs candidate host wall-clock latency in ms."""
+    base_ms = bench_host_wall(base_fn, warmup=warmup, rep=rep, sync_after=sync_after) / 1000.0
+    cand_ms = bench_host_wall(cand_fn, warmup=warmup, rep=rep, sync_after=sync_after) / 1000.0
+    return {
+        "baseline_host_ms": base_ms,
+        "host_wall_ms": cand_ms,
+        "host_speedup": (base_ms / cand_ms) if cand_ms > 0 else 0.0,
+        "host_delta_ms": base_ms - cand_ms,
+    }
 '''

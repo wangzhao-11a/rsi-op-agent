@@ -96,6 +96,7 @@ class GateThresholds(BaseModel):
     min_speedup_ratio: float = Field(default=1.05, gt=1.0)
     min_tok_delta_ms: float = Field(default=0.10, ge=0.0)
     max_regression_ratio: float = Field(default=1.02, ge=1.0)
+    max_host_regression_ratio: float = Field(default=1.05, ge=1.0)
     require_cold_l2: bool = True
     required_batch_sizes: list[int] = Field(default_factory=lambda: [1, 2, 4, 8, 16, 32])
 
@@ -108,6 +109,8 @@ class MemoryConfig(BaseModel):
 class ProfilerConfig(BaseModel):
     trace_path: str = ""
     report_path: str = ""
+    capture_cmd: str = ""
+    capture_timeout_s: float = Field(default=600.0, gt=0)
     anchor_regex: str = r"_lm_head_q4_coarse_kernel"
     saturation_pct: float = Field(default=85.0, gt=0.0, le=100.0)
     op_bytes_mb: dict[str, float] = Field(default_factory=dict)

@@ -1,6 +1,7 @@
 """Multi-stream PyTorch/Chrome trace analyzer with sweep-line wall attribution and Roofline ranking."""
 from __future__ import annotations
 
+import bisect
 import collections
 import json
 import re
@@ -62,6 +63,10 @@ class ProfileReport:
     dur_sum_ms: float
     gap_ms: float
     overlap_ratio: float
+    idle_pct: float = 0.0
+    gap_buckets: dict[str, dict] = field(default_factory=dict)
+    top_gap_pairs: list[dict] = field(default_factory=list)
+    runtime_stats: dict[str, dict] = field(default_factory=dict)
     categories: list[CategoryStats] = field(default_factory=list)
     top_kernels: list[dict] = field(default_factory=list)
 
@@ -76,7 +81,11 @@ class ProfileReport:
             "union_ms": round(self.union_ms, 3),
             "dur_sum_ms": round(self.dur_sum_ms, 3),
             "gap_ms": round(self.gap_ms, 3),
+            "idle_pct": round(self.idle_pct, 2),
             "overlap_ratio": round(self.overlap_ratio, 3),
+            "gap_buckets": self.gap_buckets,
+            "top_gap_pairs": self.top_gap_pairs,
+            "runtime_stats": self.runtime_stats,
             "top_kernels": self.top_kernels,
             "categories": [
                 {
@@ -195,6 +204,166 @@ _ASCEND_TASK_TYPES = {
     "AI_CORE", "AI_VECTOR_CORE", "MIX_AIC", "MIX_AIV", "HCCL", "FFTS_PLUS", "AI_CPU"
 }
 
+_TIMELINE_EXTRA_TASK_TYPES = {
+    "SDMA_SQE", "PCIE_DMA_SQE", "COMMUNICATION", "MODEL_EXECUTE", "EVENT WAIT"
+}
+
+_HOST_CATS = {
+    "python_function", "cpu_op", "cann_api", "ascendcl", "cuda_runtime",
+    "node", "enqueue", "dequeue", "user_annotation", "runtime",
+}
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _classify_runtime_event(name: str, cat: str, task_type: str) -> str | None:
+    cl = cat.lower()
+    if cl in ("python_function", "cpu_op"):
+        return None
+    nl = name.lower()
+    ttu = task_type.upper()
+    if ttu in ("SDMA_SQE", "PCIE_DMA_SQE") or "memcpy" in nl or "cudamemcpy" in nl or cl == "gpu_memcpy":
+        return "memcpy"
+    if ttu == "EVENT WAIT" or "event wait" in nl or "synchronize" in nl:
+        return "event_wait"
+    if ttu in ("COMMUNICATION", "HCCL") or any(k in nl for k in ("hccl", "hcom", "nccl", "allreduce", "all_reduce", "allgather", "all_gather", "reducescatter", "reduce_scatter", "alltoall", "all_to_all")):
+        return "comm"
+    if ttu == "MODEL_EXECUTE" or "model_execute" in nl or "cudagraphlaunch" in nl or "graph_launch" in nl:
+        return "graph_exec"
+    return None
+
+
+def _extract_timeline_and_stats(
+    trace_events: list[dict],
+    t_start: float | None = None,
+    t_end: float | None = None,
+) -> tuple[list[dict], dict[str, dict]]:
+    """Extract merged-interval timeline events (kernels + transfer/sync/comm/graph) and runtime stats."""
+    timeline: list[dict] = []
+    rt_acc: dict[str, list[float]] = {
+        "memcpy": [0.0, 0.0],
+        "event_wait": [0.0, 0.0],
+        "comm": [0.0, 0.0],
+        "graph_exec": [0.0, 0.0],
+    }
+    for e in trace_events:
+        if e.get("ph") != "X":
+            continue
+        dur = _safe_float(e.get("dur", 0))
+        if dur <= 0:
+            continue
+        ts = _safe_float(e.get("ts"), -1.0)
+        if ts < 0:
+            continue
+        if t_start is not None and ts + dur < t_start:
+            continue
+        if t_end is not None and ts > t_end:
+            continue
+        cat = str(e.get("cat") or "")
+        cat_l = cat.lower()
+        args = e.get("args") or {}
+        tt = str(args.get("Task Type") or "")
+        name = str(e.get("name") or "")
+        if name == "PROFILING_DISABLE":
+            continue
+
+        rt_kind = _classify_runtime_event(name, cat, tt)
+        if rt_kind is not None:
+            rt_acc[rt_kind][0] += 1
+            rt_acc[rt_kind][1] += dur
+
+        is_kernel = (cat_l == "kernel") or (tt in _ASCEND_TASK_TYPES)
+        is_extra = (tt in _TIMELINE_EXTRA_TASK_TYPES) or (cat_l == "gpu_memcpy") or (rt_kind == "memcpy" and cat_l in ("kernel", "gpu_memcpy", ""))
+        if is_kernel or is_extra:
+            timeline.append({"name": name, "ts": ts, "dur": dur, "end": ts + dur, "tt": tt, "cat": cat})
+
+    timeline.sort(key=lambda x: x["ts"])
+    runtime_stats = {
+        k: {"count": int(v[0]), "total_ms": round(v[1] / 1000.0, 3)}
+        for k, v in rt_acc.items()
+    }
+    return timeline, runtime_stats
+
+
+def _compute_gaps(
+    timeline_events: list[dict],
+    min_gap_us: float = 50.0,
+    max_gap_us: float = 50000.0,
+    top_n: int = 12,
+) -> tuple[dict[str, dict], list[dict], list[dict]]:
+    """Compute merged-interval gap buckets, aggregated (before->after) pairs, and single largest gaps."""
+    buckets = {
+        "ge_1ms": {"count": 0, "total_ms": 0.0},
+        "100_1000us": {"count": 0, "total_ms": 0.0},
+        "50_100us": {"count": 0, "total_ms": 0.0},
+    }
+    if not timeline_events:
+        return buckets, [], []
+
+    merged: list[list] = []
+    for ev in timeline_events:
+        s = ev["ts"]
+        e = ev["end"]
+        nm = ev["name"]
+        if not merged or s > merged[-1][1]:
+            merged.append([s, e, nm, nm])
+        elif e > merged[-1][1]:
+            merged[-1][1] = e
+            merged[-1][3] = nm
+
+    pair_acc: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+    singles: list[dict] = []
+    for i in range(1, len(merged)):
+        g_start = merged[i - 1][1]
+        g_end = merged[i][0]
+        g_us = g_end - g_start
+        if g_us < min_gap_us:
+            continue
+        if g_us >= 1000.0:
+            bk = "ge_1ms"
+        elif g_us >= 100.0:
+            bk = "100_1000us"
+        else:
+            bk = "50_100us"
+        buckets[bk]["count"] += 1
+        buckets[bk]["total_ms"] += g_us / 1000.0
+        b_name = merged[i - 1][3]
+        a_name = merged[i][2]
+        singles.append(
+            {
+                "gap_us": round(g_us, 1),
+                "start_us": g_start,
+                "end_us": g_end,
+                "before": b_name,
+                "after": a_name,
+            }
+        )
+        if g_us < max_gap_us:
+            key = (b_name[:60], a_name[:60])
+            pair_acc[key][0] += 1
+            pair_acc[key][1] += g_us
+
+    for bk in buckets:
+        buckets[bk]["total_ms"] = round(buckets[bk]["total_ms"], 3)
+
+    top_pairs = [
+        {
+            "before": b,
+            "after": a,
+            "count": int(cnt),
+            "total_ms": round(tot / 1000.0, 3),
+            "avg_us": round(tot / max(1.0, cnt), 1),
+        }
+        for (b, a), (cnt, tot) in sorted(pair_acc.items(), key=lambda kv: -kv[1][1])[:top_n]
+    ]
+    singles.sort(key=lambda x: -x["gap_us"])
+    return buckets, top_pairs, singles
+
 
 def _extract_kernel_events(trace_events: list[dict]) -> list[dict]:
     """Normalize NVIDIA Chrome trace (`cat=kernel`) and Ascend `trace_view.json` (`Task Type`)."""
@@ -244,7 +413,13 @@ def analyze_trace_events(
 
     span_ms, union_ms, dur_sum_ms, gap_ms, acc = _sweep_line_attribution(target, rules)
     overlap_ratio = (dur_sum_ms / union_ms) if union_ms > 0 else 1.0
+    idle_pct = (100.0 * gap_ms / span_ms) if span_ms > 0 else 0.0
     streams = {str(k): v for k, v in collections.Counter(e.get("tid") for e in target).items()}
+
+    win_start = min((e["ts"] for e in target), default=None) if step_mode else None
+    win_end = max((e["ts"] + e["dur"] for e in target), default=None) if step_mode else None
+    timeline, runtime_stats = _extract_timeline_and_stats(trace_events, t_start=win_start, t_end=win_end)
+    gap_buckets, top_gap_pairs, _ = _compute_gaps(timeline)
 
     denom = span_ms if span_ms > 0 else 1.0
     bw_map = op_bytes_mb or {}
@@ -307,6 +482,10 @@ def analyze_trace_events(
         dur_sum_ms=dur_sum_ms,
         gap_ms=gap_ms,
         overlap_ratio=overlap_ratio,
+        idle_pct=idle_pct,
+        gap_buckets=gap_buckets,
+        top_gap_pairs=top_gap_pairs,
+        runtime_stats=runtime_stats,
         categories=cats,
         top_kernels=top_kernels,
     )
@@ -331,15 +510,33 @@ def analyze_trace_file(
 
 
 def render_roofline_markdown(report: ProfileReport) -> str:
-    mode = "单步 decode 稳态窗口" if report.step_mode else "全 trace"
+    mode = "单步稳态窗口" if report.step_mode else "全 trace"
+    busy_pct = (100.0 * report.union_ms / report.span_ms) if report.span_ms > 0 else 0.0
+    idle_pct = report.idle_pct or ((100.0 * report.gap_ms / report.span_ms) if report.span_ms > 0 else 0.0)
     lines = [
-        f"## 多流时间线与 Roofline 剖析（{report.hardware}，{mode}）",
+        f"## 多流时间线与时间账剖析（{report.hardware}，{mode}）",
         "",
         f"- kernel 数：`{report.num_kernels}`；流分布：`{report.streams}`",
-        f"- 真实墙钟跨度：`{report.span_ms:.2f} ms`；GPU 并集忙时：`{report.union_ms:.2f} ms`；"
-        f"各流累计耗时：`{report.dur_sum_ms:.2f} ms`；**重叠倍率 `overlap_ratio = {report.overlap_ratio:.3f}`**；"
-        f"空闲空洞：`{report.gap_ms:.2f} ms`",
-        f"- 持续带宽基线：`{report.sustained_bw_gbps:.0f} GB/s`（切勿只看未去重叠的 `raw_ms` 判断瓶颈！）",
+        f"- 墙钟跨度 `wall_ms`：`{report.span_ms:.2f} ms`；设备并集忙时 `device_busy_ms`：`{report.union_ms:.2f} ms`（**`{busy_pct:.1f}%`**）；"
+        f"空闲空洞 `idle_gap_ms`：`{report.gap_ms:.2f} ms`（**`{idle_pct:.1f}%`**）；"
+        f"各流累计耗时：`{report.dur_sum_ms:.2f} ms`；重叠倍率 `overlap_ratio = {report.overlap_ratio:.3f}`",
+        f"- 持续带宽基线：`{report.sustained_bw_gbps:.0f} GB/s`",
+    ]
+    if report.runtime_stats:
+        rt_parts = [
+            f"`{k}`: {v.get('count', 0)}× / {v.get('total_ms', 0.0):.2f} ms"
+            for k, v in report.runtime_stats.items()
+        ]
+        lines.append("- 运行时事件统计：" + "；".join(rt_parts))
+    if report.gap_buckets:
+        gb = report.gap_buckets
+        lines.append(
+            "- 空泡分桶："
+            f"`>=1ms`: {gb.get('ge_1ms', {}).get('count', 0)}× ({gb.get('ge_1ms', {}).get('total_ms', 0.0):.1f} ms)；"
+            f"`100-1000us`: {gb.get('100_1000us', {}).get('count', 0)}× ({gb.get('100_1000us', {}).get('total_ms', 0.0):.1f} ms)；"
+            f"`50-100us`: {gb.get('50_100us', {}).get('count', 0)}× ({gb.get('50_100us', {}).get('total_ms', 0.0):.1f} ms)"
+        )
+    lines += [
         "",
         "| 算子类别 | calls | raw_ms | wall_ms | solo_ms | ovlp_ms | wall% | eff_GB/s | ideal_ms | headroom_ms | 状态 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
@@ -353,6 +550,18 @@ def render_roofline_markdown(report: ProfileReport) -> str:
             f"| `{c.name}` | {c.calls} | {c.raw_ms:.2f} | {c.wall_ms:.2f} | {c.solo_ms:.2f} | {c.ovlp_ms:.2f} | "
             f"{c.wall_pct:.1f}% | {eff} | {ideal} | {hr} | {status} |"
         )
+    if report.top_gap_pairs:
+        lines += [
+            "",
+            "### Top 12 空泡对（按累计空闲时间，50us–50ms）",
+            "",
+            "| before | after | count | total_ms | avg_us |",
+            "|---|---|---:|---:|---:|",
+        ]
+        for g in report.top_gap_pairs[:12]:
+            lines.append(
+                f"| `{g['before']}` | `{g['after']}` | {g['count']} | {g['total_ms']:.2f} | {g['avg_us']:.1f} |"
+            )
     if report.top_kernels:
         lines += [
             "",
@@ -367,3 +576,204 @@ def render_roofline_markdown(report: ProfileReport) -> str:
                 f"| `{short}` | `{k['category']}` | {k['calls']} | {k['raw_ms']:.3f} | {k['avg_us']:.1f} | {k['pct']:.1f}% |"
             )
     return "\n".join(lines) + "\n"
+
+
+def _match_text(text: str, needle: str) -> bool:
+    if not needle:
+        return True
+    try:
+        return re.search(needle, text, re.IGNORECASE) is not None
+    except re.error:
+        return needle.lower() in text.lower()
+
+
+class TraceQueryIndex:
+    """Lazy-loaded, bisect-indexed trace query helper for autonomous agent drill-down."""
+
+    def __init__(
+        self,
+        trace_path: str | Path,
+        hw: HardwareProfile | None = None,
+        anchor_regex: str | None = None,
+    ):
+        self.trace_path = Path(trace_path)
+        self.hw = hw or HardwareProfile(
+            name="generic", vendor="generic", arch="generic",
+            l2_mb=64.0, spec_bw_gbps=1000.0, sustained_bw_gbps=1000.0,
+            cold_pool_mb=128.0, graph_api="graph", jit_warning_pattern="",
+        )
+        self.anchor_regex = anchor_regex
+        self._loaded = False
+        self._report: ProfileReport | None = None
+        self._timeline: list[dict] = []
+        self._all_x_events: list[dict] = []
+        self._host_events: list[tuple[float, float, float, str, str]] = []
+        self._host_starts: list[float] = []
+        self._host_prefix_max_end: list[float] = []
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        if not self.trace_path.exists():
+            raise FileNotFoundError(f"Trace file not found: {self.trace_path}")
+        data = json.loads(self.trace_path.read_text(encoding="utf-8"))
+        events = data.get("traceEvents", []) if isinstance(data, dict) else data
+        self._report = analyze_trace_events(events, hw=self.hw, anchor_regex=self.anchor_regex)
+        self._timeline, _ = _extract_timeline_and_stats(events)
+        all_x: list[dict] = []
+        host_evs: list[tuple[float, float, float, str, str]] = []
+        for e in events:
+            if e.get("ph") != "X":
+                continue
+            dur = _safe_float(e.get("dur", 0))
+            if dur <= 0:
+                continue
+            ts = _safe_float(e.get("ts"), -1.0)
+            if ts < 0:
+                continue
+            cat = str(e.get("cat") or "")
+            args = e.get("args") or {}
+            tt = str(args.get("Task Type") or "")
+            name = str(e.get("name") or "")
+            label_cat = cat or (f"TaskType:{tt}" if tt else "unknown")
+            all_x.append({"name": name, "ts": ts, "dur": dur, "cat": label_cat, "tt": tt})
+            if cat.lower() in _HOST_CATS or tt in ("EVENT WAIT", "SDMA_SQE", "PCIE_DMA_SQE", "COMMUNICATION"):
+                host_evs.append((ts, ts + dur, dur, name, label_cat))
+        host_evs.sort(key=lambda x: x[0])
+        starts: list[float] = []
+        pmax: list[float] = []
+        cur = -1.0
+        for s, end, _, _, _ in host_evs:
+            starts.append(s)
+            if end > cur:
+                cur = end
+            pmax.append(cur)
+        self._all_x_events = all_x
+        self._host_events = host_evs
+        self._host_starts = starts
+        self._host_prefix_max_end = pmax
+        self._loaded = True
+
+    def query(
+        self,
+        action: str,
+        before: str = "",
+        after: str = "",
+        pattern: str = "",
+        cat: str = "",
+        min_gap_us: float = 50.0,
+        max_gap_us: float = 50000.0,
+        limit: int = 15,
+    ) -> str:
+        self._ensure_loaded()
+        lim = max(1, min(50, int(limit or 15)))
+        act = (action or "summary").strip().lower()
+        rep = self._report
+        assert rep is not None
+
+        if act == "summary":
+            payload = {
+                "trace": str(self.trace_path),
+                "step_mode": rep.step_mode,
+                "num_kernels": rep.num_kernels,
+                "streams": rep.streams,
+                "wall_ms": round(rep.span_ms, 3),
+                "busy_ms": round(rep.union_ms, 3),
+                "idle_gap_ms": round(rep.gap_ms, 3),
+                "idle_pct": round(rep.idle_pct, 2),
+                "overlap_ratio": round(rep.overlap_ratio, 3),
+                "gap_buckets": rep.gap_buckets,
+                "runtime_stats": rep.runtime_stats,
+            }
+            return "[query_trace: summary]\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+
+        if act == "top_gaps":
+            buckets, pairs, singles = _compute_gaps(
+                self._timeline, min_gap_us=min_gap_us, max_gap_us=max_gap_us, top_n=lim
+            )
+            payload = {
+                "gap_buckets": buckets,
+                "top_gap_pairs": pairs,
+                "top_single_gaps": [
+                    {k: v for k, v in s.items() if k not in ("start_us", "end_us")}
+                    for s in singles[:10]
+                ],
+            }
+            return "[query_trace: top_gaps]\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+
+        if act == "gap_context":
+            _, _, singles = _compute_gaps(
+                self._timeline, min_gap_us=min_gap_us, max_gap_us=max_gap_us, top_n=lim
+            )
+            matched = [
+                g for g in singles
+                if g["gap_us"] < max_gap_us
+                and _match_text(g["before"], before)
+                and _match_text(g["after"], after)
+            ]
+            if not matched:
+                return f"[query_trace: gap_context]\nNo gaps matched before={before!r} after={after!r} min_gap_us={min_gap_us}."
+            sample_gaps = matched[: min(30, len(matched))]
+            ov_acc: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+            for g in sample_gaps:
+                ws = g["start_us"] - 50.0
+                we = g["end_us"] + 50.0
+                # Find rightmost index with start <= we, then walk backwards while prefix_max_end >= ws
+                hi = bisect.bisect_right(self._host_starts, we)
+                for i in range(hi - 1, -1, -1):
+                    if self._host_prefix_max_end[i] < ws:
+                        break
+                    s, end, _dur, name, lcat = self._host_events[i]
+                    ov = min(end, we) - max(s, ws)
+                    if ov > 0:
+                        key = (lcat, name[:120])
+                        ov_acc[key][0] += 1
+                        ov_acc[key][1] += ov
+            top_ctx = [
+                {
+                    "cat": lcat,
+                    "name": nm,
+                    "hits": int(cnt),
+                    "overlap_ms": round(ov_us / 1000.0, 3),
+                }
+                for (lcat, nm), (cnt, ov_us) in sorted(ov_acc.items(), key=lambda kv: -kv[1][1])[:lim]
+            ]
+            payload = {
+                "matched_gaps": len(matched),
+                "sampled_gaps": len(sample_gaps),
+                "filter": {"before": before, "after": after, "min_gap_us": min_gap_us},
+                "sample_timings": [
+                    {"gap_us": g["gap_us"], "before": g["before"], "after": g["after"]}
+                    for g in sample_gaps[:5]
+                ],
+                "overlapping_host_runtime_events": top_ctx,
+            }
+            return "[query_trace: gap_context]\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+
+        if act == "top_kernels":
+            return "[query_trace: top_kernels]\n" + json.dumps(rep.top_kernels[:lim], ensure_ascii=False, indent=2)
+
+        if act == "search_events":
+            pat = pattern or ""
+            ev_acc: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+            for e in self._all_x_events:
+                if cat and not _match_text(e["cat"], cat) and not _match_text(e["tt"], cat):
+                    continue
+                if pat and not _match_text(e["name"], pat):
+                    continue
+                key = (e["cat"], e["name"][:120])
+                ev_acc[key][0] += 1
+                ev_acc[key][1] += e["dur"]
+            hits = [
+                {
+                    "cat": lcat,
+                    "name": nm,
+                    "count": int(cnt),
+                    "total_ms": round(tot / 1000.0, 3),
+                    "avg_us": round(tot / max(1.0, cnt), 1),
+                }
+                for (lcat, nm), (cnt, tot) in sorted(ev_acc.items(), key=lambda kv: -kv[1][1])[:lim]
+            ]
+            return "[query_trace: search_events]\n" + json.dumps(hits, ensure_ascii=False, indent=2)
+
+        return f"ERROR: unknown query_trace action {action!r}; valid: summary, top_gaps, gap_context, top_kernels, search_events"

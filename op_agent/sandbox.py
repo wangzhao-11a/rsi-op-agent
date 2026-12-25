@@ -171,6 +171,20 @@ def parse_report_json(output: str) -> dict | None:
     return found
 
 
+def _has_structural_reduction(src: dict) -> bool:
+    for cand_k, base_k in (
+        ("sync_count", "baseline_sync_count"),
+        ("memcpy_count", "baseline_memcpy_count"),
+        ("launch_count", "baseline_launch_count"),
+        ("graph_breaks", "baseline_graph_breaks"),
+    ):
+        cv = src.get(cand_k)
+        bv = src.get(base_k)
+        if cv is not None and bv is not None and cv < bv:
+            return True
+    return False
+
+
 def evaluate_gates(
     report: dict | None,
     thresholds: GateThresholds,
@@ -178,13 +192,13 @@ def evaluate_gates(
     exit_code: int = 0,
     raw_output: str = "",
 ) -> GateDecision:
-    """Evaluate all 4 mandatory gates: accuracy, graph, jit, speedup."""
+    """Evaluate mandatory gates for both `kernel` and `framework` modes plus bubble regression guard."""
     if exit_code != 0:
         return GateDecision(
             passed=False,
             failed_gates=["compile"],
             summary=f"Verification script exited with code {exit_code}",
-            repair_hint="修复编译/运行时错误（确保包含真实张量布局与边界守卫如 e<0、mask_n），再重新运行验证。",
+            repair_hint="修复编译/运行时错误（确保包含真实张量布局与边界守卫），再重新运行验证。",
             raw_output=raw_output[-2500:],
         )
     if not isinstance(report, dict):
@@ -200,46 +214,75 @@ def evaluate_gates(
     hints: list[str] = []
     details: dict = {}
 
+    raw_mode = str(report.get("mode") or "kernel").lower().strip()
+    is_framework = raw_mode in ("framework", "host_bubble", "subgraph")
+    mode_label = "framework" if is_framework else "kernel"
+    details["mode"] = mode_label
+
     cases = report.get("cases") or []
     if not cases:
         return GateDecision(
             passed=False,
             failed_gates=["protocol"],
             summary="Report contains no test cases",
-            repair_hint="请在 report['cases'] 中至少给出所有受影响 M 的精度/Graph/首调 JIT/冷 L2 耗时结果。",
+            repair_hint="请在 report['cases'] 中至少给出受影响档位的精度/Graph/JIT/耗时对比结果。",
             raw_output=raw_output[-2500:],
         )
 
-    # Gate 1: Accuracy
+    # Gate 1: Accuracy / Equivalence
     acc_errs: list[str] = []
-    if thresholds.require_real_layout and not report.get("real_layout_tested", False):
-        acc_errs.append("real_layout_tested != True")
-    for c in cases:
-        m = c.get("m")
-        cos = c.get("cos")
-        md = c.get("max_abs_diff")
-        if cos is None or cos < thresholds.min_cos:
-            acc_errs.append(f"M={m}: cos={cos} < {thresholds.min_cos}")
-        if md is None or md > thresholds.max_abs_diff:
-            acc_errs.append(f"M={m}: max_abs_diff={md} > {thresholds.max_abs_diff}")
-        if "argmax_match" in c and c["argmax_match"] < 1.0:
-            acc_errs.append(f"M={m}: argmax_match={c['argmax_match']} < 1.0")
-        if "top2_logp_err" in c and c["top2_logp_err"] > thresholds.max_top2_logp_err:
-            acc_errs.append(f"M={m}: top2_logp_err={c['top2_logp_err']} > {thresholds.max_top2_logp_err}")
+    if is_framework:
+        if report.get("real_layout_tested") is False:
+            acc_errs.append("real_layout_tested == False")
+        for c in cases:
+            m = c.get("m")
+            if c.get("exact_match") is True:
+                continue
+            cos = c.get("cos")
+            md = c.get("max_abs_diff")
+            if cos is None or cos < thresholds.min_cos:
+                acc_errs.append(f"M={m}: cos={cos} < {thresholds.min_cos}")
+            if md is None or md > thresholds.max_abs_diff:
+                acc_errs.append(f"M={m}: max_abs_diff={md} > {thresholds.max_abs_diff}")
+    else:
+        if thresholds.require_real_layout and not report.get("real_layout_tested", False):
+            acc_errs.append("real_layout_tested != True")
+        for c in cases:
+            m = c.get("m")
+            cos = c.get("cos")
+            md = c.get("max_abs_diff")
+            if cos is None or cos < thresholds.min_cos:
+                acc_errs.append(f"M={m}: cos={cos} < {thresholds.min_cos}")
+            if md is None or md > thresholds.max_abs_diff:
+                acc_errs.append(f"M={m}: max_abs_diff={md} > {thresholds.max_abs_diff}")
+            if "argmax_match" in c and c["argmax_match"] < 1.0:
+                acc_errs.append(f"M={m}: argmax_match={c['argmax_match']} < 1.0")
+            if "top2_logp_err" in c and c["top2_logp_err"] > thresholds.max_top2_logp_err:
+                acc_errs.append(f"M={m}: top2_logp_err={c['top2_logp_err']} > {thresholds.max_top2_logp_err}")
     if acc_errs:
         failed.append("accuracy")
-        hints.append("精度门控未通过：" + "; ".join(acc_errs[:5]) + "。保持 FP32 累加，核对 scale 布局与 mask。")
+        hints.append("精度/等价门控未通过：" + "; ".join(acc_errs[:5]) + "。")
     details["accuracy_errors"] = acc_errs
 
     # Gate 2: Graph capture & replay
     graph_errs: list[str] = []
     if thresholds.require_graph:
-        for c in cases:
-            if not c.get("graph_ok", False):
-                graph_errs.append(f"M={c.get('m')}: graph_ok={c.get('graph_ok')}")
+        if is_framework:
+            any_graph = False
+            for c in cases:
+                if "graph_ok" in c:
+                    any_graph = True
+                    if not c.get("graph_ok", False):
+                        graph_errs.append(f"M={c.get('m')}: graph_ok={c.get('graph_ok')}")
+            if not any_graph and report.get("graph_ok") is not True:
+                graph_errs.append("missing graph_ok=True in framework report or cases")
+        else:
+            for c in cases:
+                if not c.get("graph_ok", False):
+                    graph_errs.append(f"M={c.get('m')}: graph_ok={c.get('graph_ok')}")
     if graph_errs:
         failed.append("graph")
-        hints.append(f"{hw.graph_api} 门控未通过：" + "; ".join(graph_errs[:5]) + "。避免捕获期间分配动态 host 控制流或触发编译。")
+        hints.append(f"{hw.graph_api} 门控未通过：" + "; ".join(graph_errs[:5]) + "。避免捕获期间引入动态 host 控制流或编译。")
     details["graph_errors"] = graph_errs
 
     # Gate 3: Zero inference-time JIT spikes
@@ -259,47 +302,78 @@ def evaluate_gates(
                 jit_errs.append(f"M={m}: first_ms={first_ms:.2f} > limit={limit:.2f} (steady={steady_ms:.3f})")
     if jit_errs:
         failed.append("jit")
-        hints.append("推理期 JIT 门控未通过：" + "; ".join(jit_errs[:5]) + "。请在模型加载期预热所有 Triton 特化尺寸（注意 M%16==0 等整除特化）。")
+        hints.append("推理期 JIT 门控未通过：" + "; ".join(jit_errs[:5]) + "。请在加载期预热所有动态 shape/stride 特化。")
     details["jit_errors"] = jit_errs
 
-    # Gate 4: Cold-L2 speedup & multi-M no-regression
+    # Gate 4: Bubble regression guard (applies to BOTH kernel and framework modes)
+    bubble_errs: list[str] = []
+    for c in cases:
+        bh = c.get("baseline_host_ms")
+        ch = c.get("host_wall_ms")
+        if bh and ch and bh > 0 and ch / bh > thresholds.max_host_regression_ratio:
+            bubble_errs.append(
+                f"M={c.get('m')}: host_wall_ms={ch:.3f} vs baseline_host_ms={bh:.3f} ({ch/bh:.2f}x > {thresholds.max_host_regression_ratio:.2f}x)"
+            )
+    for scope_name, src in [("report", report)] + [(f"M={c.get('m')}", c) for c in cases]:
+        sc, bsc = src.get("sync_count"), src.get("baseline_sync_count")
+        if sc is not None and bsc is not None and sc > bsc:
+            bubble_errs.append(f"{scope_name}: sync_count={sc} > baseline_sync_count={bsc}")
+        gb, bgb = src.get("graph_breaks"), src.get("baseline_graph_breaks")
+        if gb is not None and bgb is not None and gb > bgb:
+            bubble_errs.append(f"{scope_name}: graph_breaks={gb} > baseline_graph_breaks={bgb}")
+    if bubble_errs:
+        failed.append("bubble_regression")
+        hints.append("空泡回归护栏未通过：" + "; ".join(bubble_errs[:5]) + "。检查是否新增了 Python 胶水、隐式同步或图切分。")
+    details["bubble_regression_errors"] = bubble_errs
+
+    # Gate 5: Speedup / Bubble reduction & multi-M no-regression
     spd_errs: list[str] = []
     reg_errs: list[str] = []
     pool_mb = float(report.get("pool_mb", 0.0) or 0.0)
     cold_l2 = bool(report.get("cold_l2", False) or pool_mb >= hw.cold_pool_mb)
-    if thresholds.require_cold_l2 and not cold_l2:
+    if not is_framework and thresholds.require_cold_l2 and not cold_l2:
         spd_errs.append(f"pool_mb={pool_mb:.1f} < cold_pool_mb={hw.cold_pool_mb:.1f}")
 
     primary_m = report.get("primary_m", 1)
     primary_case = next((c for c in cases if c.get("m") == primary_m), cases[0])
     base_ms = primary_case.get("baseline_ms")
     cand_ms = primary_case.get("steady_ms")
+    if is_framework and (not base_ms or not cand_ms):
+        base_ms = base_ms or primary_case.get("baseline_host_ms")
+        cand_ms = cand_ms or primary_case.get("host_wall_ms")
+
     calls_per_tok = float(report.get("calls_per_tok", 1.0) or 1.0)
     speedup = None
     tok_delta_ms = None
+    structural_ok = is_framework and (_has_structural_reduction(report) or _has_structural_reduction(primary_case))
     if base_ms and cand_ms and cand_ms > 0:
         speedup = base_ms / cand_ms
         tok_delta_ms = (base_ms - cand_ms) * calls_per_tok
-        if speedup < thresholds.min_speedup_ratio and tok_delta_ms < thresholds.min_tok_delta_ms:
+        meets_perf = (speedup >= thresholds.min_speedup_ratio) or (tok_delta_ms >= thresholds.min_tok_delta_ms)
+        meets_struct = structural_ok and (cand_ms <= base_ms)
+        if not meets_perf and not meets_struct:
             spd_errs.append(
                 f"primary M={primary_case.get('m')}: speedup={speedup:.3f}x (<{thresholds.min_speedup_ratio}x) "
                 f"and tok_delta={tok_delta_ms:.3f}ms (<{thresholds.min_tok_delta_ms:.2f}ms)"
             )
-    else:
-        spd_errs.append("missing baseline_ms/steady_ms on primary case")
+    elif not structural_ok:
+        spd_errs.append("missing baseline_ms/steady_ms (or baseline_host_ms/host_wall_ms) on primary case")
 
     for c in cases:
         bm = c.get("baseline_ms")
         cm = c.get("steady_ms")
+        if is_framework and (not bm or not cm):
+            bm = bm or c.get("baseline_host_ms")
+            cm = cm or c.get("host_wall_ms")
         if bm and cm and bm > 0 and cm / bm > thresholds.max_regression_ratio:
             reg_errs.append(f"M={c.get('m')}: {cm:.3f}ms vs base {bm:.3f}ms ({cm/bm:.2f}x)")
 
     if reg_errs:
         failed.append("multi_m_regression")
-        hints.append("多档并发退化门控未通过：" + "; ".join(reg_errs[:5]) + "。改为权重单次流式复用或收紧 _MAX_M 触发上限。")
+        hints.append("多档并发退化门控未通过：" + "; ".join(reg_errs[:5]) + "。")
     if spd_errs:
         failed.append("speedup")
-        hints.append("冷 L2 收益门控未通过：" + "; ".join(spd_errs[:5]) + "。若已贴近硬件带宽墙请直接放弃该假设。")
+        hints.append("收益门控未通过：" + "; ".join(spd_errs[:5]) + "。若 headroom 不足请放弃该假设。")
 
     details.update(
         {
@@ -307,19 +381,25 @@ def evaluate_gates(
             "pool_mb": pool_mb,
             "speedup": round(speedup, 4) if speedup is not None else None,
             "tok_delta_ms": round(tok_delta_ms, 4) if tok_delta_ms is not None else None,
+            "structural_reduction": structural_ok,
             "speedup_errors": spd_errs,
             "regression_errors": reg_errs,
         }
     )
 
     passed = not failed
-    fatal_headroom = (failed == ["speedup"]) and not reg_errs and cold_l2
-    summary = (
-        f"ALL 4 GATES PASSED (primary M={primary_case.get('m')}: "
-        f"{speedup:.2f}x, -{tok_delta_ms:.3f} ms/tok)"
-        if passed
-        else f"FAILED gates: {', '.join(failed)}"
-    )
+    fatal_headroom = (failed == ["speedup"]) and not reg_errs and (True if is_framework else cold_l2)
+    if passed:
+        prefix = "ALL GATES PASSED [framework]" if is_framework else "ALL 4 GATES PASSED"
+        if speedup is not None and tok_delta_ms is not None:
+            summary = (
+                f"{prefix} (primary M={primary_case.get('m')}: "
+                f"{speedup:.2f}x, -{tok_delta_ms:.3f} ms/tok)"
+            )
+        else:
+            summary = f"{prefix} (structural bubble reduction verified)"
+    else:
+        summary = f"FAILED gates [{mode_label}]: {', '.join(failed)}"
     return GateDecision(
         passed=passed,
         failed_gates=failed,

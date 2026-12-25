@@ -28,10 +28,10 @@ _PHASE_ORDER = {
 _PHASE_ALLOWED_TOOLS: dict[str, set[str]] = {
     PHASE_TRIAGE: {
         "list_files", "get_symbols", "grep_search", "read_file", "git_diff",
-        "run_probe", "edit_file", "write_file", "finish",
+        "query_trace", "run_probe", "edit_file", "write_file", "finish",
     },
     PHASE_PROBE: {
-        "run_probe", "read_file", "edit_file", "write_file", "git_diff", "finish",
+        "query_trace", "run_probe", "read_file", "edit_file", "write_file", "git_diff", "finish",
     },
     PHASE_IMPLEMENT: {
         "edit_file", "write_file", "revert_file", "read_file", "git_diff",
@@ -43,13 +43,13 @@ _PHASE_ALLOWED_TOOLS: dict[str, set[str]] = {
     },
 }
 
-_SYSTEM_PROMPT = """You are an autonomous operator optimization agent running inside a phased state machine:
-  1. TRIAGE: Inspect file structure concisely using `list_files`, `grep_search`, and `get_symbols` (AST outlines). Do NOT bulk-read entire files blindly! Pick ONE concrete operator hotspot with measurable headroom.
-  2. PROBE: Run a short `run_probe` microbench on the real GPU/NPU sandbox (with `op_agent_harness`) to measure baseline latency/effective bandwidth before editing. If already saturated, call `finish(action='abandon', ...)`.
-  3. IMPLEMENT: Make minimal, surgical edits ONLY inside allowed engine paths (`edit_file`/`write_file`), and write `.op_agent/verify.py` using `op_agent_harness`.
-  4. VERIFY_REPAIR: Call `run_verify` directly to test all 4 mandatory gates (accuracy, graph, jit, cold-L2 speedup + multi-M no-regression). Fix failures immediately based on the returned diagnostics. When ALL 4 GATES PASS, call `finish(action='submit', ...)`. If only speedup fails (headroom too small), call `finish(action='abandon', ...)`.
+_SYSTEM_PROMPT = """You are an autonomous inference performance optimization agent running inside a phased state machine:
+  1. TRIAGE: Inspect the profiling report, use `query_trace` (if available) to drill into idle gaps, host/runtime overlap, or device hotspots, and inspect code concisely using `list_files`, `grep_search`, and `get_symbols` before reading files. Decide from measured evidence what is actually limiting end-to-end latency (host/sync/transfer/graph bubbles vs multi-op launch overhead vs a single device kernel). Do NOT assume writing or rewriting a kernel is always the right move.
+  2. PROBE: Run a short `run_probe` microbench or `query_trace` drill-down to verify the suspected bottleneck and baseline latency (device time and/or host wall time) before editing. If no editable bottleneck has meaningful headroom, call `finish(action='abandon', ...)` with concrete measured evidence.
+  3. IMPLEMENT: Make minimal, surgical edits ONLY inside allowed engine paths (`edit_file`/`write_file`), choosing whichever technique best matches the measured bottleneck. Write `.op_agent/verify.py` using `op_agent_harness` with `mode='kernel'` (single-op cold-L2 benchmark) or `mode='framework'` (host/sync/graph/subgraph/fusion bubble reduction). Also watch for bubble regressions (extra host wall time, syncs, or graph breaks).
+  4. VERIFY_REPAIR: Call `run_verify` to run the objective gates (accuracy/equivalence, graph, zero JIT, bubble regression guard, and speedup/reduction). Fix failures using the returned diagnostics. When all gates pass, call `finish(action='submit', ...)`. If only speedup fails (headroom too small), call `finish(action='abandon', ...)`.
 
-Keep every step focused, fast, and grounded in real measured numbers."""
+Keep every step focused, fast, and strictly grounded in real measurements."""
 
 
 class NativeAgentEngine:
@@ -87,6 +87,8 @@ class NativeAgentEngine:
             allowed_paths=self.cfg.engine.allowed_paths,
             verify_script_rel=self.cfg.engine.verify_script_rel,
             sandbox=self.sandbox,
+            trace_path=self.cfg.profiler.trace_path or None,
+            anchor_regex=self.cfg.profiler.anchor_regex or None,
         )
         messages: list[dict] = [
             {"role": "system", "content": _SYSTEM_PROMPT},
@@ -267,7 +269,7 @@ class NativeAgentEngine:
                     elif res.gate_decision.fatal_headroom:
                         force_finish_only = True
                         nudge = (
-                            "[Loop Controller] Only the cold-L2 speedup gate failed (headroom too small). "
+                            "[Loop Controller] Only the speedup/reduction gate failed (headroom too small). "
                             "Only `finish` is enabled now. Call `finish(action='abandon', op=..., reason=..., cited_memory_ids=[...])`."
                         )
                 if res.finish_card is not None:
@@ -288,8 +290,8 @@ class NativeAgentEngine:
                         self.journal.emit("phase_transition", from_phase=PHASE_TRIAGE, to_phase=PHASE_PROBE, turn=turn, reason="budget")
                         nudge = (
                             "[Loop Controller] Hard phase transition -> PROBE. Inspection tools (`list_files`, `grep_search`, "
-                            "`get_symbols`) are now masked out. Call `run_probe` to measure one concrete operator or "
-                            "edit the target file and `.op_agent/verify.py` directly."
+                            "`get_symbols`) are now masked out. Use `query_trace` / `run_probe` to verify one concrete bottleneck "
+                            "(host/sync/graph bubble or device kernel), or edit the target file and `.op_agent/verify.py` directly."
                         )
                     else:
                         nudge = (

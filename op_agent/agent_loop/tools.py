@@ -10,6 +10,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..profiler import TraceQueryIndex
 from ..sandbox import GateDecision, SandboxRunner
 
 _SKIP_DIRS = {".git", "__pycache__", ".pytest_cache"}
@@ -133,8 +134,37 @@ TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "query_trace",
+            "description": (
+                "Inspect the captured profiling trace objectively. "
+                "Use action='summary' for wall/busy/idle/runtime stats, "
+                "'top_gaps' for aggregated idle gap pairs and largest single gaps, "
+                "'gap_context' (with optional before/after regex) to see overlapping host/runtime/python events inside gaps, "
+                "'top_kernels' for hottest device kernels, or 'search_events' (with regex pattern and optional cat)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["summary", "top_gaps", "gap_context", "top_kernels", "search_events"],
+                    },
+                    "before": {"type": "string", "description": "Optional regex matching event before gap."},
+                    "after": {"type": "string", "description": "Optional regex matching event after gap."},
+                    "pattern": {"type": "string", "description": "Optional regex for search_events."},
+                    "cat": {"type": "string", "description": "Optional category/Task Type filter for search_events."},
+                    "min_gap_us": {"type": "number", "description": "Minimum gap microseconds (default 50)."},
+                    "limit": {"type": "integer", "description": "Max entries to return (default 15, max 50)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_probe",
-            "description": "Run a short Python micro-probe on the real GPU/NPU sandbox (with op_agent_harness and package overlay) to measure baseline kernel latency/bandwidth before editing.",
+            "description": "Run a short Python micro-probe on the real GPU/NPU sandbox (with op_agent_harness and package overlay) to measure baseline device or host wall latency before editing.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -149,7 +179,7 @@ TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_verify",
-            "description": "Run .op_agent/verify.py through the 4 mandatory gates (accuracy, graph, jit, speedup + multi-M no-regression) on the real GPU/NPU sandbox right now.",
+            "description": "Run .op_agent/verify.py through the mandatory objective gates (accuracy/equivalence, graph, jit, bubble regression guard, and speedup/reduction for mode='kernel' or 'framework') on the real GPU/NPU sandbox.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -222,12 +252,17 @@ class OperatorToolRuntime:
         allowed_paths: list[str],
         verify_script_rel: str,
         sandbox: SandboxRunner | None = None,
+        trace_path: str | Path | None = None,
+        anchor_regex: str | None = None,
     ):
         self.ws = Path(workspace).resolve()
         self.allowed_paths = [p.replace("\\", "/") for p in allowed_paths]
         self.verify_script_rel = verify_script_rel.replace("\\", "/")
         self.verify_top = self.verify_script_rel.split("/", 1)[0]
         self.sandbox = sandbox
+        self.trace_path = Path(trace_path) if trace_path else None
+        self.anchor_regex = anchor_regex
+        self._trace_idx: TraceQueryIndex | None = None
 
     def _resolve_safe(self, rel: str) -> tuple[Path | None, str | None]:
         raw = (rel or ".").replace("\\", "/")
@@ -466,6 +501,27 @@ class OperatorToolRuntime:
             text += "\n--- raw_output tail ---\n" + dec.raw_output[-2500:]
         return ToolResult(text, phase_hint="VERIFY_REPAIR", gate_decision=dec)
 
+    def _query_trace(self, args: dict) -> ToolResult:
+        if not self.trace_path:
+            return ToolResult("ERROR: profiler.trace_path is not configured", is_read_only=True)
+        if not self.trace_path.exists():
+            return ToolResult(f"ERROR: trace file not found: {self.trace_path}", is_read_only=True)
+        if self._trace_idx is None:
+            self._trace_idx = TraceQueryIndex(self.trace_path, anchor_regex=self.anchor_regex)
+        try:
+            out = self._trace_idx.query(
+                action=str(args.get("action") or "summary"),
+                before=str(args.get("before") or ""),
+                after=str(args.get("after") or ""),
+                pattern=str(args.get("pattern") or ""),
+                cat=str(args.get("cat") or ""),
+                min_gap_us=float(args.get("min_gap_us") or 50.0),
+                limit=int(args.get("limit") or 15),
+            )
+            return ToolResult(out[:_MAX_TOOL_OUTPUT_CHARS], is_read_only=True)
+        except Exception as exc:
+            return ToolResult(f"ERROR: query_trace failed: {exc}", is_read_only=True)
+
     def execute(self, name: str, args: dict) -> ToolResult:
         if name == "list_files":
             return self._list_files(args)
@@ -477,6 +533,8 @@ class OperatorToolRuntime:
             return self._read_file(args)
         if name == "git_diff":
             return self._git_diff(args)
+        if name == "query_trace":
+            return self._query_trace(args)
         if name == "edit_file":
             return self._edit_file(args)
         if name == "write_file":
