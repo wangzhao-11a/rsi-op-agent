@@ -12,6 +12,7 @@ from . import brief, profiler
 from .codex import CodexDriver, ReplayCodexDriver
 from .config import AgentConfig
 from .memory import MemoryStore, ingest_rsi_ledger
+from .openai_driver import OpenAIAgentDriver
 from .sandbox import GateDecision, SandboxRunner
 
 
@@ -94,13 +95,20 @@ class OpAgentLoop:
     def __init__(
         self,
         cfg: AgentConfig,
-        driver: CodexDriver | ReplayCodexDriver | None = None,
+        driver: CodexDriver | OpenAIAgentDriver | ReplayCodexDriver | None = None,
         sandbox: SandboxRunner | None = None,
         memory: MemoryStore | None = None,
     ):
         self.cfg = cfg
         self.hw = cfg.hw
-        self.driver = driver or CodexDriver(cfg.codex)
+        if driver is not None:
+            self.driver = driver
+        elif cfg.codex.mode == "openai_api":
+            self.driver = OpenAIAgentDriver(
+                cfg.codex, cfg.engine.allowed_paths, cfg.engine.verify_script_rel
+            )
+        else:
+            self.driver = CodexDriver(cfg.codex)
         self.sandbox = sandbox or SandboxRunner(cfg.sandbox, cfg.gates, self.hw)
         self.memory = memory or MemoryStore(cfg.memory.root)
 

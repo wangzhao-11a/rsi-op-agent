@@ -35,10 +35,17 @@ class EngineConfig(BaseModel):
 
 
 class CodexConfig(BaseModel):
-    mode: Literal["local", "docker", "replay"] = "docker"
+    mode: Literal["local", "docker", "openai_api", "replay"] = "docker"
     cmd: str = "codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --output-last-message {last_msg} -"
     docker_image: str = "rsi-agent:codex"
     codex_config: str = ""
+    api_base: str = ""
+    api_key_env: str = "OPENAI_API_KEY"
+    model: str = ""
+    max_tool_turns: int = Field(default=24, gt=0)
+    http_timeout_s: float = Field(default=180.0, gt=0)
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=8192, gt=0)
     cpus: int = Field(default=4, gt=0)
     timeout_s: float = Field(default=1500.0, gt=0)
     max_inner_iters: int = Field(default=4, gt=0)

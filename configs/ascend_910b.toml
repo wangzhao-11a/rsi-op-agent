@@ -11,7 +11,12 @@ allowed_paths = ["vllm_ascend/", "vllm/"]
 verify_script_rel = ".op_agent/verify.py"
 
 [codex]
-mode = "docker"
+# 可选 mode: "openai_api"（直连 OpenAI 兼容接口，无需 Codex CLI）、"local"、"docker"
+mode = "openai_api"
+api_base = "http://127.0.0.1:18000/v1"
+model = "ds-0731"
+max_tool_turns = 24
+http_timeout_s = 180
 docker_image = "rsi-agent:codex"
 codex_config = "/opt/dpc_om/log/codex-config.toml"
 cpus = 4
