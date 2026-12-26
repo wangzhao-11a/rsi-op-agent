@@ -586,4 +586,83 @@ def test_context_manager_fold_only_over_budget_preserves_reads():
     assert total2 <= 1500
 
 
+def test_loop_reprofiles_automatically_on_commit_change(tmp_path: Path):
+    import sys
+    from op_agent.loop import OpAgentLoop
+
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "m.py").write_text("X = 1\n", encoding="utf-8")
+    _init_repo(ws)
+    c1 = subprocess.run(
+        ["git", "rev-parse", "--short=12", "HEAD"],
+        cwd=ws, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    trace_path = tmp_path / "trace_view.json"
+    report_path = tmp_path / "roofline.md"
+    calls_log = tmp_path / "cap_calls.log"
+    cap_script = tmp_path / "cap.py"
+    sample_json = json.dumps({"traceEvents": _sample_ascend_trace()})
+    cap_script.write_text(
+        "import os, pathlib\n"
+        f"pathlib.Path({str(trace_path)!r}).write_text({sample_json!r}, encoding='utf-8')\n"
+        f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write((os.environ.get('RSI_HEAD') or '') + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(api_base="http://fake", model="m"),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        profiler=ProfilerConfig(
+            trace_path=str(trace_path),
+            report_path=str(report_path),
+            capture_cmd=f'"{sys.executable}" "{cap_script}"',
+            reprofile_on_commit=True,
+            anchor_regex="",
+        ),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    loop = OpAgentLoop(cfg, driver=ScriptedProvider([]), sandbox=SandboxRunner(cfg.sandbox, cfg.gates, cfg.hw, mock_fn=lambda _w: (0, "")))
+
+    # 1. First call on c1 triggers capture, writes report & .commit, records fact
+    md1 = loop._load_roofline_md(ws)
+    assert md1
+    assert report_path.exists()
+    sidecar = Path(str(report_path) + ".commit")
+    assert sidecar.read_text(encoding="utf-8").strip() == c1
+    calls = calls_log.read_text(encoding="utf-8").splitlines()
+    assert calls == [c1]
+    facts = [item["summary"] for item in loop.memory.load_kind("fact")]
+    assert any(f"Profile@{c1}:" in s for s in facts)
+
+    # 2. Second call on same HEAD skips capture
+    md2 = loop._load_roofline_md(ws)
+    assert md2 == md1
+    assert calls_log.read_text(encoding="utf-8").splitlines() == [c1]
+
+    # 3. New commit c2 triggers automatic re-profile and records Profile@c2
+    (ws / "vllm_ascend" / "m.py").write_text("X = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "c2"], cwd=ws, check=True)
+    c2 = subprocess.run(
+        ["git", "rev-parse", "--short=12", "HEAD"],
+        cwd=ws, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert c2 != c1
+
+    md3 = loop._load_roofline_md(ws)
+    assert md3
+    assert sidecar.read_text(encoding="utf-8").strip() == c2
+    assert calls_log.read_text(encoding="utf-8").splitlines() == [c1, c2]
+    facts2 = [item["summary"] for item in loop.memory.load_kind("fact")]
+    assert any(f"Profile@{c2}:" in s for s in facts2)
+
+
+
 

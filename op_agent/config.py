@@ -113,6 +113,7 @@ class ProfilerConfig(BaseModel):
     report_path: str = ""
     capture_cmd: str = ""
     capture_timeout_s: float = Field(default=600.0, gt=0)
+    reprofile_on_commit: bool = False
     anchor_regex: str = r"_lm_head_q4_coarse_kernel"
     saturation_pct: float = Field(default=85.0, gt=0.0, le=100.0)
     op_bytes_mb: dict[str, float] = Field(default_factory=dict)

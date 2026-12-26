@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -115,13 +116,42 @@ class OpAgentLoop:
             self.driver = CodexDriver(cfg.codex)
         self.memory = memory or MemoryStore(cfg.memory.root)
 
-    def _load_roofline_md(self) -> str:
+    def _load_roofline_md(self, ws: Path | None = None) -> str:
         pcfg = self.cfg.profiler
-        if pcfg.report_path and Path(pcfg.report_path).exists():
+        head = (
+            _git(ws, "rev-parse", "--short=12", "HEAD", check=False).stdout.strip()
+            if ws is not None
+            else ""
+        )
+        if pcfg.report_path:
+            commit_sidecar: Path | None = Path(pcfg.report_path + ".commit")
+        elif pcfg.trace_path:
+            commit_sidecar = Path(pcfg.trace_path + ".commit")
+        else:
+            commit_sidecar = None
+
+        last_commit = (
+            commit_sidecar.read_text(encoding="utf-8").strip()
+            if commit_sidecar and commit_sidecar.exists()
+            else ""
+        )
+        commit_changed = bool(pcfg.reprofile_on_commit and head and last_commit != head)
+        trace_exists = bool(pcfg.trace_path and Path(pcfg.trace_path).exists())
+        report_exists = bool(pcfg.report_path and Path(pcfg.report_path).exists())
+
+        if report_exists and not commit_changed:
             return Path(pcfg.report_path).read_text(encoding="utf-8")
-        if pcfg.trace_path and not Path(pcfg.trace_path).exists() and pcfg.capture_cmd.strip():
+
+        need_capture = bool(pcfg.capture_cmd.strip() and (not trace_exists or commit_changed))
+        captured_ok = False
+        if need_capture:
+            env = dict(os.environ)
+            if ws is not None:
+                env["RSI_WORKSPACE"] = str(ws)
+            if head:
+                env["RSI_HEAD"] = head
             with DeviceLock(self.cfg.sandbox.lock_file):
-                subprocess.run(
+                proc = subprocess.run(
                     pcfg.capture_cmd,
                     shell=True,
                     check=False,
@@ -130,8 +160,15 @@ class OpAgentLoop:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    env=env,
                 )
-        if pcfg.trace_path and Path(pcfg.trace_path).exists():
+            captured_ok = proc.returncode == 0
+
+        if (
+            pcfg.trace_path
+            and Path(pcfg.trace_path).exists()
+            and (not report_exists or captured_ok or not need_capture)
+        ):
             rep = profiler.analyze_trace_file(
                 pcfg.trace_path,
                 hw=self.hw,
@@ -139,7 +176,44 @@ class OpAgentLoop:
                 op_bytes_mb=pcfg.op_bytes_mb or None,
                 saturation_pct=pcfg.saturation_pct,
             )
-            return profiler.render_roofline_markdown(rep)
+            md = profiler.render_roofline_markdown(rep)
+            if pcfg.report_path:
+                rp = Path(pcfg.report_path)
+                rp.parent.mkdir(parents=True, exist_ok=True)
+                rp.write_text(md, encoding="utf-8")
+                rp.with_suffix(".json").write_text(
+                    json.dumps(rep.to_dict(), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            if commit_sidecar and head and (captured_ok or not need_capture):
+                commit_sidecar.parent.mkdir(parents=True, exist_ok=True)
+                commit_sidecar.write_text(head, encoding="utf-8")
+            if commit_changed and captured_ok:
+                if rep.top_gap_pairs:
+                    tg = rep.top_gap_pairs[0]
+                    top_gap_str = f"{tg['before']} -> {tg['after']} ({tg['total_ms']}ms / {tg['count']}x)"
+                else:
+                    top_gap_str = "none"
+                self.memory.add(
+                    "fact",
+                    scope=self.cfg.scope(),
+                    summary=(
+                        f"Profile@{head}: span={rep.span_ms:.1f}ms busy={rep.union_ms:.1f}ms "
+                        f"gap={rep.gap_ms:.1f}ms ({rep.idle_pct:.1f}% idle); top_gap={top_gap_str}"
+                    ),
+                    evidence={
+                        "commit": head,
+                        "span_ms": round(rep.span_ms, 2),
+                        "union_ms": round(rep.union_ms, 2),
+                        "gap_ms": round(rep.gap_ms, 2),
+                        "idle_pct": round(rep.idle_pct, 2),
+                        "top_gap": rep.top_gap_pairs[:3],
+                    },
+                )
+            return md
+
+        if report_exists:
+            return Path(pcfg.report_path).read_text(encoding="utf-8")
         return ""
 
     def _save_trajectory(self, result: LoopResult) -> Path:
@@ -173,7 +247,7 @@ class OpAgentLoop:
         if rsi_brief_path and Path(rsi_brief_path).exists():
             outer_brief = Path(rsi_brief_path).read_text(encoding="utf-8")
 
-        roofline_md = self._load_roofline_md()
+        roofline_md = self._load_roofline_md(ws)
         trajectory: list[dict] = []
         prior_attempts: list[str] = []
 
