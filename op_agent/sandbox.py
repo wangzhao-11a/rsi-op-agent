@@ -194,11 +194,21 @@ def evaluate_gates(
 ) -> GateDecision:
     """Evaluate mandatory gates for both `kernel` and `framework` modes plus bubble regression guard."""
     if exit_code != 0:
+        hint = "修复编译/运行时错误（确保包含真实张量布局与边界守卫），再重新运行验证。"
+        if (
+            "Torch not compiled with CUDA enabled" in raw_output
+            or (hw.vendor == "ascend" and "cuda" in raw_output.lower())
+        ):
+            hint += (
+                " 检测到在 Ascend NPU 环境中触发了 torch.cuda 调用："
+                "请先 import torch_npu，使用 op_agent_harness.get_device_name() / torch.npu，"
+                "避免在验证脚本中直接调用 torch.cuda.* 或触发未初始化 Ascend 平台的 vLLM CUDA 辅助路径。"
+            )
         return GateDecision(
             passed=False,
             failed_gates=["compile"],
             summary=f"Verification script exited with code {exit_code}",
-            repair_hint="修复编译/运行时错误（确保包含真实张量布局与边界守卫），再重新运行验证。",
+            repair_hint=hint,
             raw_output=raw_output[-2500:],
         )
     if not isinstance(report, dict):

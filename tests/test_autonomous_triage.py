@@ -664,5 +664,32 @@ def test_loop_reprofiles_automatically_on_commit_change(tmp_path: Path):
     assert any(f"Profile@{c2}:" in s for s in facts2)
 
 
+def test_ascend_cuda_error_adds_npu_repair_hint():
+    hw = get_profile("ascend-910b")
+    th = GateThresholds()
+    dec = evaluate_gates(
+        None,
+        th,
+        hw,
+        exit_code=1,
+        raw_output="Traceback...\nAssertionError: Torch not compiled with CUDA enabled\n",
+    )
+    assert not dec.passed
+    assert "compile" in dec.failed_gates
+    assert "torch_npu" in dec.repair_hint
+    assert "op_agent_harness.get_device_name()" in dec.repair_hint
+
+    hw_nv = get_profile("gb10-sm121")
+    dec_nv = evaluate_gates(
+        None,
+        th,
+        hw_nv,
+        exit_code=1,
+        raw_output="RuntimeError: CUDA error: invalid argument\n",
+    )
+    assert "torch_npu" not in dec_nv.repair_hint
+
+
+
 
 
