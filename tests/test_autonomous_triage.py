@@ -789,6 +789,56 @@ def test_fatal_headroom_does_not_force_abandon_before_engine_edit(tmp_path: Path
     assert any(e.get("event") == "tool_blocked" and e.get("tool") == "edit_file" for e in events_b)
 
 
+def test_gate_passed_without_engine_diff_does_not_lock_to_submit(tmp_path: Path):
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "runner.py").write_text("SYNC = True\n", encoding="utf-8")
+    _init_repo(ws)
+
+    def mock_pass(_w: Path):
+        rep = {
+            "mode": "framework",
+            "primary_m": 1,
+            "jit_warnings": 0,
+            "sync_count": 0,
+            "baseline_sync_count": 1,
+            "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 0.8, "steady_ms": 0.7, "baseline_ms": 1.0}],
+        }
+        return 0, REPORT_PREFIX + json.dumps(rep)
+
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake", model="m",
+            triage_max_turns=1, probe_max_turns=1, implement_max_turns=6, verify_max_turns=6,
+            hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    prov = ScriptedProvider([
+        LLMResponse(tool_calls=[ToolCall("t1", "list_files", "{}")]),
+        LLMResponse(tool_calls=[ToolCall("p1", "git_diff", "{}")]),
+        LLMResponse(tool_calls=[ToolCall("1", "write_file", json.dumps({"path": ".op_agent/verify.py", "content": "# base\n"}))]),
+        LLMResponse(tool_calls=[ToolCall("2", "run_verify", "{}")]),
+        # Zero diff under vllm_ascend/ -> must NOT lock to finish-only, must allow edit_file -> re-verify -> submit
+        LLMResponse(tool_calls=[ToolCall("3", "edit_file", json.dumps({"path": "vllm_ascend/runner.py", "old_text": "SYNC = True", "new_text": "SYNC = False"}))]),
+        LLMResponse(tool_calls=[ToolCall("4", "run_verify", "{}")]),
+        LLMResponse(tool_calls=[ToolCall("5", "finish", json.dumps({"action": "submit", "id": "real-1", "op": "runner", "hypothesis": "skip sync", "expected": "faster"}))]),
+    ])
+    eng = NativeAgentEngine(cfg, provider=prov, sandbox=SandboxRunner(cfg.sandbox, cfg.gates, cfg.hw, mock_fn=mock_pass))
+    reply = eng.propose(ws, "Go")
+    assert reply.returncode == 0
+    assert reply.card.get("action") == "submit"
+    assert (ws / "vllm_ascend" / "runner.py").read_text(encoding="utf-8") == "SYNC = False\n"
+    events = [json.loads(l) for l in (tmp_path / "runs" / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert any(e.get("event") == "verify_passed_no_diff" for e in events)
+
+
+
 
 
 

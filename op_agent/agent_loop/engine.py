@@ -355,11 +355,29 @@ class NativeAgentEngine:
                     if res.gate_decision.passed:
                         dup_verify_count = 0
                         last_verify_sig = ""
-                        force_finish_only = True
-                        nudge = (
-                            "[Loop Controller] ALL 4 GATES PASSED! Only `finish` is enabled now. "
-                            "Call `finish(action='submit', id=..., op=..., hypothesis=..., expected=..., cited_memory_ids=[...])` immediately."
-                        )
+                        if _has_engine_diff(
+                            workspace,
+                            self.cfg.engine.allowed_paths,
+                            self.cfg.engine.verify_script_rel,
+                        ):
+                            force_finish_only = True
+                            nudge = (
+                                "[Loop Controller] ALL 4 GATES PASSED! Only `finish` is enabled now. "
+                                "Call `finish(action='submit', id=..., op=..., hypothesis=..., expected=..., cited_memory_ids=[...])` immediately."
+                            )
+                        else:
+                            allow_read_next_turn = True
+                            self.journal.emit(
+                                "verify_passed_no_diff",
+                                phase=phase,
+                                turn=turn,
+                                summary=res.gate_decision.summary,
+                            )
+                            nudge = (
+                                "[Loop Controller] `run_verify` reported PASS, but NO file under allowed_paths has been modified yet. "
+                                "Do NOT submit a zero-diff candidate: inspect/edit the target file under allowed_paths via `edit_file`/`write_file` "
+                                "and re-run `run_verify` to verify your actual change."
+                            )
                     elif res.gate_decision.fatal_headroom:
                         if _has_engine_diff(
                             workspace,
