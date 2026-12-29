@@ -690,6 +690,106 @@ def test_ascend_cuda_error_adds_npu_repair_hint():
     assert "torch_npu" not in dec_nv.repair_hint
 
 
+def test_fatal_headroom_does_not_force_abandon_before_engine_edit(tmp_path: Path):
+    # Case A: speedup=1.0x before editing vllm_ascend/ -> do NOT lock to finish, allow edit -> submit
+    ws_a = tmp_path / "repo_a"
+    (ws_a / "vllm_ascend").mkdir(parents=True)
+    (ws_a / "vllm_ascend" / "runner.py").write_text("SYNC = True\n", encoding="utf-8")
+    _init_repo(ws_a)
+
+    verify_calls_a = {"n": 0}
+
+    def mock_a(_w: Path):
+        verify_calls_a["n"] += 1
+        if verify_calls_a["n"] == 1:
+            rep = {
+                "mode": "framework",
+                "primary_m": 1,
+                "jit_warnings": 0,
+                "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 1.0, "steady_ms": 1.0, "baseline_ms": 1.0}],
+            }
+        else:
+            rep = {
+                "mode": "framework",
+                "primary_m": 1,
+                "jit_warnings": 0,
+                "sync_count": 0,
+                "baseline_sync_count": 1,
+                "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 0.8, "steady_ms": 0.7, "baseline_ms": 1.0}],
+            }
+        return 0, REPORT_PREFIX + json.dumps(rep)
+
+    cfg_a = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake", model="m",
+            triage_max_turns=2, probe_max_turns=2, implement_max_turns=6, verify_max_turns=6,
+            hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock_a")),
+        memory=MemoryConfig(root=str(tmp_path / "mem_a")),
+        artifacts_dir=str(tmp_path / "runs_a"),
+    )
+    prov_a = ScriptedProvider([
+        LLMResponse(tool_calls=[ToolCall("1", "write_file", json.dumps({"path": ".op_agent/verify.py", "content": "# base\n"}))]),
+        LLMResponse(tool_calls=[ToolCall("2", "run_verify", "{}")]),
+        # Must NOT be locked to finish-only here because vllm_ascend/ has no diff yet!
+        LLMResponse(tool_calls=[ToolCall("3", "edit_file", json.dumps({"path": "vllm_ascend/runner.py", "old_text": "SYNC = True", "new_text": "SYNC = False"}))]),
+        LLMResponse(tool_calls=[ToolCall("4", "run_verify", "{}")]),
+        LLMResponse(tool_calls=[ToolCall("5", "finish", json.dumps({"action": "submit", "id": "ok-1", "op": "runner", "hypothesis": "skip sync", "expected": "faster"}))]),
+    ])
+    eng_a = NativeAgentEngine(cfg_a, provider=prov_a, sandbox=SandboxRunner(cfg_a.sandbox, cfg_a.gates, cfg_a.hw, mock_fn=mock_a))
+    reply_a = eng_a.propose(ws_a, "Go")
+    assert reply_a.returncode == 0
+    assert reply_a.card.get("action") == "submit"
+    assert (ws_a / "vllm_ascend" / "runner.py").read_text(encoding="utf-8") == "SYNC = False\n"
+
+    # Case B: speedup=1.0x AFTER editing vllm_ascend/ -> MUST lock to finish-only!
+    ws_b = tmp_path / "repo_b"
+    (ws_b / "vllm_ascend").mkdir(parents=True)
+    (ws_b / "vllm_ascend" / "runner.py").write_text("SYNC = True\n", encoding="utf-8")
+    _init_repo(ws_b)
+
+    def mock_b(_w: Path):
+        rep = {
+            "mode": "framework",
+            "primary_m": 1,
+            "jit_warnings": 0,
+            "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 1.0, "steady_ms": 1.0, "baseline_ms": 1.0}],
+        }
+        return 0, REPORT_PREFIX + json.dumps(rep)
+
+    cfg_b = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake", model="m",
+            triage_max_turns=2, probe_max_turns=2, implement_max_turns=6, verify_max_turns=6,
+            hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock_b")),
+        memory=MemoryConfig(root=str(tmp_path / "mem_b")),
+        artifacts_dir=str(tmp_path / "runs_b"),
+    )
+    prov_b = ScriptedProvider([
+        LLMResponse(tool_calls=[ToolCall("1", "edit_file", json.dumps({"path": "vllm_ascend/runner.py", "old_text": "SYNC = True", "new_text": "SYNC = False"}))]),
+        LLMResponse(tool_calls=[ToolCall("2", "write_file", json.dumps({"path": ".op_agent/verify.py", "content": "# edited\n"}))]),
+        LLMResponse(tool_calls=[ToolCall("3", "run_verify", "{}")]),
+        # Now edit_file MUST be blocked because fatal_headroom locked to finish-only
+        LLMResponse(tool_calls=[ToolCall("4", "edit_file", json.dumps({"path": "vllm_ascend/runner.py", "old_text": "SYNC = False", "new_text": "SYNC = True"}))]),
+        LLMResponse(tool_calls=[ToolCall("5", "finish", json.dumps({"action": "abandon", "op": "runner", "reason": "no headroom"}))]),
+    ])
+    eng_b = NativeAgentEngine(cfg_b, provider=prov_b, sandbox=SandboxRunner(cfg_b.sandbox, cfg_b.gates, cfg_b.hw, mock_fn=mock_b))
+    reply_b = eng_b.propose(ws_b, "Go")
+    assert reply_b.card.get("action") == "abandon"
+    events_b = [json.loads(l) for l in (tmp_path / "runs_b" / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert any(e.get("event") == "tool_blocked" and e.get("tool") == "edit_file" for e in events_b)
+
+
+
 
 
 

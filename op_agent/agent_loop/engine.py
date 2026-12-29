@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -85,6 +86,44 @@ def _summarize_tool_args(name: str, args: dict) -> str:
     if name == "finish":
         return f"action={args.get('action')} op={args.get('op') or ''}"[:160]
     return ""
+
+
+def _has_engine_diff(workspace: Path, allowed_paths: list[str], verify_rel: str) -> bool:
+    """Return True if at least one non-temp file under allowed_paths is modified/untracked."""
+    p = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-uall"],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if p.returncode != 0:
+        return True  # fail safe: keep existing behavior if git status unavailable
+    norm_verify = verify_rel.replace("\\", "/").lstrip("./")
+    norm_allowed = [a.replace("\\", "/").lstrip("./") for a in allowed_paths]
+    for line in p.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip()
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1].strip()
+        path = path.strip('"').replace("\\", "/").lstrip("./")
+        if (
+            path == norm_verify
+            or path.startswith(".op_agent/")
+            or path.endswith(".pyc")
+            or "/__pycache__/" in f"/{path}"
+        ):
+            continue
+        if not norm_allowed:
+            return True
+        for prefix in norm_allowed:
+            p_clean = prefix.rstrip("/")
+            if path == p_clean or path.startswith(p_clean + "/"):
+                return True
+    return False
 
 
 class NativeAgentEngine:
@@ -322,11 +361,30 @@ class NativeAgentEngine:
                             "Call `finish(action='submit', id=..., op=..., hypothesis=..., expected=..., cited_memory_ids=[...])` immediately."
                         )
                     elif res.gate_decision.fatal_headroom:
-                        force_finish_only = True
-                        nudge = (
-                            "[Loop Controller] Only the speedup/reduction gate failed (headroom too small). "
-                            "Only `finish` is enabled now. Call `finish(action='abandon', op=..., reason=..., cited_memory_ids=[...])`."
-                        )
+                        if _has_engine_diff(
+                            workspace,
+                            self.cfg.engine.allowed_paths,
+                            self.cfg.engine.verify_script_rel,
+                        ):
+                            force_finish_only = True
+                            nudge = (
+                                "[Loop Controller] Only the speedup/reduction gate failed (headroom too small). "
+                                "Only `finish` is enabled now. Call `finish(action='abandon', op=..., reason=..., cited_memory_ids=[...])`."
+                            )
+                        else:
+                            allow_read_next_turn = True
+                            self.journal.emit(
+                                "baseline_verify_ready",
+                                phase=phase,
+                                turn=turn,
+                                summary=res.gate_decision.summary,
+                            )
+                            nudge = (
+                                "[Loop Controller] Baseline `.op_agent/verify.py` ran cleanly, but no file under "
+                                "allowed_paths has been modified yet (speedup=1.0x is expected on unmodified code). "
+                                "Do NOT abandon yet: apply your optimization under allowed_paths via `edit_file`/`write_file` "
+                                "and re-run `run_verify`."
+                            )
                     else:
                         sig = f"{res.gate_decision.failed_gates}|{res.gate_decision.summary}|{err_tail[:180]}"
                         if sig == last_verify_sig:
