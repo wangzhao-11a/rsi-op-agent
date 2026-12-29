@@ -69,6 +69,8 @@ class ProfileReport:
     runtime_stats: dict[str, dict] = field(default_factory=dict)
     categories: list[CategoryStats] = field(default_factory=list)
     top_kernels: list[dict] = field(default_factory=list)
+    top_host_python: list[dict] = field(default_factory=list)
+    top_host_syncs: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -87,6 +89,8 @@ class ProfileReport:
             "top_gap_pairs": self.top_gap_pairs,
             "runtime_stats": self.runtime_stats,
             "top_kernels": self.top_kernels,
+            "top_host_python": self.top_host_python,
+            "top_host_syncs": self.top_host_syncs,
             "categories": [
                 {
                     "name": c.name,
@@ -212,6 +216,90 @@ _HOST_CATS = {
     "python_function", "cpu_op", "cann_api", "ascendcl", "cuda_runtime",
     "node", "enqueue", "dequeue", "user_annotation", "runtime",
 }
+
+_HOST_PY_BOILERPLATE = (
+    "threading.py",
+    "multiprocessing/",
+    "queue.py",
+    "torch/utils/_contextlib.py",
+    "<string>",
+    "worker_main",
+    "worker_busy_loop",
+    "async_output_busy_",
+    "decorate_context",
+)
+
+_STACK_CATS = {"python_function", "cpu_op", "user_annotation"}
+_SYNC_KEYWORDS = ("synchronize", "event wait", "model_wait_complete", "memcpy")
+
+
+def _shorten_frame(name: str, max_len: int = 68) -> str:
+    if len(name) <= max_len:
+        return name
+    return ".../" + name[-(max_len - 4):]
+
+
+def _extract_host_hotspots(
+    trace_events: list[dict],
+    span_ms: float,
+    t_start: float | None = None,
+    t_end: float | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Extract top non-boilerplate Python frames and runtime sync/wait/memcpy events grouped by (tid, name)."""
+    py_acc: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+    sync_acc: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+    for e in trace_events:
+        if e.get("ph") != "X":
+            continue
+        dur = _safe_float(e.get("dur", 0))
+        if dur <= 0:
+            continue
+        ts = _safe_float(e.get("ts"), -1.0)
+        if ts < 0:
+            continue
+        if t_start is not None and ts + dur < t_start:
+            continue
+        if t_end is not None and ts > t_end:
+            continue
+        cat_l = str(e.get("cat") or "").lower()
+        name = str(e.get("name") or "")
+        if not name or name == "PROFILING_DISABLE":
+            continue
+        tid = str(e.get("tid") or "")
+        if cat_l == "python_function":
+            if any(bp in name for bp in _HOST_PY_BOILERPLATE):
+                continue
+            py_acc[(tid, name)][0] += 1
+            py_acc[(tid, name)][1] += dur
+        elif cat_l not in ("python_function", "cpu_op"):
+            nl = name.lower()
+            if any(k in nl for k in _SYNC_KEYWORDS):
+                sync_acc[(tid, name)][0] += 1
+                sync_acc[(tid, name)][1] += dur
+
+    denom = span_ms if span_ms > 0 else 1.0
+    top_py = [
+        {
+            "tid": tid,
+            "name": name,
+            "calls": int(cnt),
+            "total_ms": round(tot / 1000.0, 3),
+            "avg_ms": round((tot / 1000.0) / max(1.0, cnt), 3),
+            "wall_pct": round(100.0 * (tot / 1000.0) / denom, 1),
+        }
+        for (tid, name), (cnt, tot) in sorted(py_acc.items(), key=lambda kv: -kv[1][1])[:12]
+    ]
+    top_sync = [
+        {
+            "tid": tid,
+            "name": name,
+            "calls": int(cnt),
+            "total_ms": round(tot / 1000.0, 3),
+            "avg_ms": round((tot / 1000.0) / max(1.0, cnt), 3),
+        }
+        for (tid, name), (cnt, tot) in sorted(sync_acc.items(), key=lambda kv: -kv[1][1])[:8]
+    ]
+    return top_py, top_sync
 
 
 def _safe_float(val, default: float = 0.0) -> float:
@@ -420,6 +508,9 @@ def analyze_trace_events(
     win_end = max((e["ts"] + e["dur"] for e in target), default=None) if step_mode else None
     timeline, runtime_stats = _extract_timeline_and_stats(trace_events, t_start=win_start, t_end=win_end)
     gap_buckets, top_gap_pairs, _ = _compute_gaps(timeline)
+    top_host_python, top_host_syncs = _extract_host_hotspots(
+        trace_events, span_ms=span_ms, t_start=win_start, t_end=win_end
+    )
 
     denom = span_ms if span_ms > 0 else 1.0
     bw_map = op_bytes_mb or {}
@@ -488,6 +579,8 @@ def analyze_trace_events(
         runtime_stats=runtime_stats,
         categories=cats,
         top_kernels=top_kernels,
+        top_host_python=top_host_python,
+        top_host_syncs=top_host_syncs,
     )
 
 
@@ -575,6 +668,33 @@ def render_roofline_markdown(report: ProfileReport) -> str:
             lines.append(
                 f"| `{short}` | `{k['category']}` | {k['calls']} | {k['raw_ms']:.3f} | {k['avg_us']:.1f} | {k['pct']:.1f}% |"
             )
+    if idle_pct >= 40.0 and (report.top_host_python or report.top_host_syncs):
+        lines += [
+            "",
+            "### 主机侧耗时剖析（Host-Bound 自动展开，按 tid 区分线程）",
+        ]
+        if report.top_host_python:
+            lines += [
+                "",
+                "| tid | python_frame | calls | total_ms | avg_ms | wall% |",
+                "|---|---|---:|---:|---:|---:|",
+            ]
+            for h in report.top_host_python:
+                lines.append(
+                    f"| `{h['tid']}` | `{_shorten_frame(h['name'], 68)}` | {h['calls']} | "
+                    f"{h['total_ms']:.2f} | {h['avg_ms']:.2f} | {h['wall_pct']:.1f}% |"
+                )
+        if report.top_host_syncs:
+            lines += [
+                "",
+                "| tid | sync_or_memcpy_event | calls | total_ms | avg_ms |",
+                "|---|---|---:|---:|---:|",
+            ]
+            for s in report.top_host_syncs:
+                lines.append(
+                    f"| `{s['tid']}` | `{_shorten_frame(s['name'], 68)}` | {s['calls']} | "
+                    f"{s['total_ms']:.2f} | {s['avg_ms']:.2f} |"
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -610,6 +730,24 @@ class TraceQueryIndex:
         self._host_events: list[tuple[float, float, float, str, str]] = []
         self._host_starts: list[float] = []
         self._host_prefix_max_end: list[float] = []
+        self._stack_by_pt: dict[tuple[str, str], tuple[list[tuple[float, float, float, str, str, str, str]], list[float], list[float]]] = {}
+        self._stack_by_tid: dict[str, tuple[list[tuple[float, float, float, str, str, str, str]], list[float], list[float]]] = {}
+        self._all_by_tid: dict[str, tuple[list[tuple[float, float, float, str, str]], list[float]]] = {}
+
+    @staticmethod
+    def _build_interval_index(
+        items: list[tuple[float, float, float, str, str, str, str]],
+    ) -> tuple[list[tuple[float, float, float, str, str, str, str]], list[float], list[float]]:
+        items.sort(key=lambda x: (x[0], -x[2]))
+        starts: list[float] = []
+        pmax: list[float] = []
+        cur = -1.0
+        for s, end, _, _, _, _, _ in items:
+            starts.append(s)
+            if end > cur:
+                cur = end
+            pmax.append(cur)
+        return items, starts, pmax
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -622,6 +760,9 @@ class TraceQueryIndex:
         self._timeline, _ = _extract_timeline_and_stats(events)
         all_x: list[dict] = []
         host_evs: list[tuple[float, float, float, str, str]] = []
+        raw_stack_pt: dict[tuple[str, str], list[tuple[float, float, float, str, str, str, str]]] = collections.defaultdict(list)
+        raw_stack_tid: dict[str, list[tuple[float, float, float, str, str, str, str]]] = collections.defaultdict(list)
+        raw_all_tid: dict[str, list[tuple[float, float, float, str, str]]] = collections.defaultdict(list)
         for e in events:
             if e.get("ph") != "X":
                 continue
@@ -631,14 +772,29 @@ class TraceQueryIndex:
             ts = _safe_float(e.get("ts"), -1.0)
             if ts < 0:
                 continue
+            end = ts + dur
             cat = str(e.get("cat") or "")
+            cat_l = cat.lower()
             args = e.get("args") or {}
             tt = str(args.get("Task Type") or "")
             name = str(e.get("name") or "")
+            pid = str(e.get("pid") or "")
+            tid = str(e.get("tid") or "")
             label_cat = cat or (f"TaskType:{tt}" if tt else "unknown")
-            all_x.append({"name": name, "ts": ts, "dur": dur, "cat": label_cat, "tt": tt})
-            if cat.lower() in _HOST_CATS or tt in ("EVENT WAIT", "SDMA_SQE", "PCIE_DMA_SQE", "COMMUNICATION"):
-                host_evs.append((ts, ts + dur, dur, name, label_cat))
+            all_x.append({"name": name, "ts": ts, "end": end, "dur": dur, "cat": label_cat, "cat_l": cat_l, "tt": tt, "pid": pid, "tid": tid})
+            if cat_l in _HOST_CATS or tt in ("EVENT WAIT", "SDMA_SQE", "PCIE_DMA_SQE", "COMMUNICATION"):
+                host_evs.append((ts, end, dur, name, label_cat))
+            if cat_l in _STACK_CATS:
+                rec = (ts, end, dur, name, label_cat, pid, tid)
+                raw_stack_pt[(pid, tid)].append(rec)
+                raw_stack_tid[tid].append(rec)
+            is_non_kernel_host = (
+                cat_l in _HOST_CATS
+                or (cat == "" and tt not in _ASCEND_TASK_TYPES)
+                or tt in ("EVENT WAIT", "SDMA_SQE", "PCIE_DMA_SQE", "COMMUNICATION", "MODEL_EXECUTE")
+            )
+            if is_non_kernel_host and name != "PROFILING_DISABLE":
+                raw_all_tid[tid].append((ts, end, dur, name, label_cat))
         host_evs.sort(key=lambda x: x[0])
         starts: list[float] = []
         pmax: list[float] = []
@@ -652,6 +808,12 @@ class TraceQueryIndex:
         self._host_events = host_evs
         self._host_starts = starts
         self._host_prefix_max_end = pmax
+        self._stack_by_pt = {k: self._build_interval_index(v) for k, v in raw_stack_pt.items()}
+        self._stack_by_tid = {k: self._build_interval_index(v) for k, v in raw_stack_tid.items()}
+        self._all_by_tid = {}
+        for tid, items in raw_all_tid.items():
+            items.sort(key=lambda x: (x[0], -x[2]))
+            self._all_by_tid[tid] = (items, [x[0] for x in items])
         self._loaded = True
 
     def query(
@@ -776,4 +938,171 @@ class TraceQueryIndex:
             ]
             return "[query_trace: search_events]\n" + json.dumps(hits, ensure_ascii=False, indent=2)
 
-        return f"ERROR: unknown query_trace action {action!r}; valid: summary, top_gaps, gap_context, top_kernels, search_events"
+        if act == "callers_of":
+            if not pattern:
+                return "ERROR: callers_of requires a non-empty 'pattern'"
+            matches = [
+                e for e in self._all_x_events
+                if (not cat or _match_text(e["cat"], cat) or _match_text(e["tt"], cat))
+                and _match_text(e["name"], pattern)
+            ]
+            if not matches:
+                return f"[query_trace: callers_of]\nNo events matched pattern={pattern!r} cat={cat!r}."
+            matches.sort(key=lambda x: -x["dur"])
+            sampled = matches[:50]
+            stack_acc: dict[tuple[str, str, tuple[str, ...]], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+
+            def _enclosing(idx_tuple, ts: float, end: float, self_name: str, self_dur: float) -> list[tuple[float, float, str]]:
+                if not idx_tuple:
+                    return []
+                items, starts, pmax = idx_tuple
+                hi = bisect.bisect_right(starts, ts)
+                found: list[tuple[float, float, str]] = []
+                for i in range(hi - 1, -1, -1):
+                    if pmax[i] < end:
+                        break
+                    s, e_end, s_dur, s_name, _s_cat, _p, _t = items[i]
+                    if s <= ts and e_end >= end:
+                        if s == ts and e_end == end and s_name == self_name and s_dur == self_dur:
+                            continue
+                        found.append((s, -s_dur, s_name))
+                found.sort()
+                return found
+
+            for m in sampled:
+                ts, end, dur, pid, tid, mname = m["ts"], m["end"], m["dur"], m["pid"], m["tid"], m["name"]
+                enc = _enclosing(self._stack_by_pt.get((pid, tid)), ts, end, mname, dur)
+                match_mode = "same_pid_tid"
+                if not enc:
+                    enc = _enclosing(self._stack_by_tid.get(tid), ts, end, mname, dur)
+                    match_mode = "same_tid"
+                if not enc:
+                    # Fallback cross-thread scan for host python/cpu_op spans enclosing [ts, end]
+                    hi = bisect.bisect_right(self._host_starts, ts)
+                    cross: list[tuple[float, float, str]] = []
+                    for i in range(hi - 1, -1, -1):
+                        if self._host_prefix_max_end[i] < end:
+                            break
+                        s, e_end, s_dur, s_name, s_cat = self._host_events[i]
+                        if s_cat.lower() in ("python_function", "cpu_op") and s <= ts and e_end >= end:
+                            cross.append((s, -s_dur, s_name))
+                    cross.sort()
+                    enc = cross
+                    match_mode = "cross_thread" if enc else "none"
+                frames = tuple(_shorten_frame(fn, 110) for _, _, fn in enc[-6:]) if enc else ("(no enclosing frame)",)
+                key = (tid, match_mode, frames)
+                stack_acc[key][0] += 1
+                stack_acc[key][1] += dur
+
+            caller_stacks = [
+                {
+                    "tid": tid,
+                    "match_mode": mode,
+                    "count": int(cnt),
+                    "total_ms": round(tot / 1000.0, 3),
+                    "avg_us": round(tot / max(1.0, cnt), 1),
+                    "stack": list(frames),
+                }
+                for (tid, mode, frames), (cnt, tot) in sorted(stack_acc.items(), key=lambda kv: -kv[1][1])[:lim]
+            ]
+            payload = {
+                "pattern": pattern,
+                "cat": cat,
+                "matched_total": len(matches),
+                "sampled": len(sampled),
+                "caller_stacks": caller_stacks,
+            }
+            return "[query_trace: callers_of]\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+
+        if act == "children_of":
+            if not pattern:
+                return "ERROR: children_of requires a non-empty 'pattern'"
+            all_matches = [
+                e for e in self._all_x_events
+                if (not cat or _match_text(e["cat"], cat) or _match_text(e["tt"], cat))
+                and _match_text(e["name"], pattern)
+            ]
+            if not all_matches:
+                return f"[query_trace: children_of]\nNo events matched pattern={pattern!r} cat={cat!r}."
+            if not cat:
+                preferred = [e for e in all_matches if e["cat_l"] in ("python_function", "cpu_op")]
+                matches = preferred if preferred else all_matches
+            else:
+                matches = all_matches
+            matches.sort(key=lambda x: -x["dur"])
+            sampled = matches[:50]
+
+            parent_total_us = 0.0
+            direct_union_us = 0.0
+            tids_seen: set[str] = set()
+            direct_acc: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+            leaf_acc: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
+
+            for p in sampled:
+                ts, end, dur, tid, pname = p["ts"], p["end"], p["dur"], p["tid"], p["name"]
+                parent_total_us += dur
+                tids_seen.add(tid)
+                entry = self._all_by_tid.get(tid)
+                if not entry:
+                    continue
+                items, starts = entry
+                idx = bisect.bisect_left(starts, ts)
+                cur_direct_end = -1.0
+                for i in range(idx, len(items)):
+                    s, e_end, c_dur, c_name, c_cat = items[i]
+                    if s > end:
+                        break
+                    if e_end > end:
+                        continue
+                    if s == ts and e_end == end and c_name == pname:
+                        continue
+                    if c_cat.lower() != "python_function":
+                        lkey = (c_cat, c_name[:120])
+                        leaf_acc[lkey][0] += 1
+                        leaf_acc[lkey][1] += c_dur
+                    # Items are sorted by (ts, -dur): a span starting >= cur_direct_end is a direct child
+                    if s >= cur_direct_end:
+                        dkey = (c_cat, c_name[:120])
+                        direct_acc[dkey][0] += 1
+                        direct_acc[dkey][1] += c_dur
+                        direct_union_us += c_dur
+                        cur_direct_end = e_end
+
+            parent_total_ms = parent_total_us / 1000.0
+            direct_union_ms = direct_union_us / 1000.0
+            payload = {
+                "pattern": pattern,
+                "cat": cat,
+                "matched_total": len(matches),
+                "sampled": len(sampled),
+                "tids": sorted(tids_seen),
+                "parent_total_ms": round(parent_total_ms, 3),
+                "parent_avg_ms": round(parent_total_ms / max(1, len(sampled)), 3),
+                "self_ms": round(max(0.0, parent_total_ms - direct_union_ms), 3),
+                "top_direct_children": [
+                    {
+                        "cat": lcat,
+                        "name": nm,
+                        "count": int(cnt),
+                        "total_ms": round(tot / 1000.0, 3),
+                        "avg_us": round(tot / max(1.0, cnt), 1),
+                    }
+                    for (lcat, nm), (cnt, tot) in sorted(direct_acc.items(), key=lambda kv: -kv[1][1])[:lim]
+                ],
+                "top_leaf_ops": [
+                    {
+                        "cat": lcat,
+                        "name": nm,
+                        "count": int(cnt),
+                        "total_ms": round(tot / 1000.0, 3),
+                        "avg_us": round(tot / max(1.0, cnt), 1),
+                    }
+                    for (lcat, nm), (cnt, tot) in sorted(leaf_acc.items(), key=lambda kv: -kv[1][1])[:lim]
+                ],
+            }
+            return "[query_trace: children_of]\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+
+        return (
+            f"ERROR: unknown query_trace action {action!r}; valid: "
+            "summary, top_gaps, gap_context, top_kernels, search_events, callers_of, children_of"
+        )

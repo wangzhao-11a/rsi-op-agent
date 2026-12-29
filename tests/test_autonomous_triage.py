@@ -838,6 +838,89 @@ def test_gate_passed_without_engine_diff_does_not_lock_to_submit(tmp_path: Path)
     assert any(e.get("event") == "verify_passed_no_diff" for e in events)
 
 
+def test_query_trace_callers_of_same_tid_across_synthetic_pid(tmp_path: Path):
+    from op_agent.profiler import TraceQueryIndex
+
+    trace = {
+        "traceEvents": [
+            # Main thread (pid=6321, tid=6321): build_attn_metadata overlaps in wall-clock time
+            {"ph": "X", "pid": 6321, "tid": 6321, "cat": "python_function", "name": "worker/attn.py(10): build_attn_metadata", "ts": 1000, "dur": 15000},
+            # Async output thread (pid=6321, tid=6731): enqueue_output -> get_output
+            {"ph": "X", "pid": 6321, "tid": 6731, "cat": "python_function", "name": "executor.py(1133): enqueue_output", "ts": 1500, "dur": 14000},
+            {"ph": "X", "pid": 6321, "tid": 6731, "cat": "python_function", "name": "async_utils.py(194): get_output", "ts": 2000, "dur": 13000},
+            # Synthetic CANN PID (pid=99999) sharing real OS TID 6731
+            {"ph": "X", "pid": 99999, "tid": 6731, "cat": "", "name": "AscendCL@aclrtSynchronizeEvent", "ts": 2500, "dur": 12000},
+            # One kernel event so analyze_trace_events succeeds
+            {"ph": "X", "pid": 1, "tid": 3, "cat": "kernel", "name": "dummy_kernel", "ts": 1000, "dur": 500},
+        ]
+    }
+    tp = tmp_path / "trace.json"
+    tp.write_text(json.dumps(trace), encoding="utf-8")
+    idx = TraceQueryIndex(tp)
+    out = idx.query("callers_of", pattern="aclrtSynchronizeEvent")
+    data = json.loads(out.split("\n", 1)[1])
+    assert data["matched_total"] == 1
+    top = data["caller_stacks"][0]
+    assert top["tid"] == "6731"
+    assert top["match_mode"] == "same_tid"
+    assert any("enqueue_output" in f for f in top["stack"])
+    assert any("get_output" in f for f in top["stack"])
+    assert not any("build_attn_metadata" in f for f in top["stack"])
+
+
+def test_query_trace_children_of_direct_and_leaf_ops(tmp_path: Path):
+    from op_agent.profiler import TraceQueryIndex
+
+    trace = {
+        "traceEvents": [
+            {"ph": "X", "pid": 10, "tid": 10, "cat": "python_function", "name": "attn.py(50): build_attn_metadata", "ts": 1000, "dur": 10000},
+            # Direct child 1 (nested grandchild should NOT double-count direct_union or appear in direct_children)
+            {"ph": "X", "pid": 10, "tid": 10, "cat": "python_function", "name": "qsa.py(20): prepare_qsa", "ts": 1500, "dur": 4000},
+            {"ph": "X", "pid": 10, "tid": 10, "cat": "cpu_op", "name": "aten::index_select", "ts": 2000, "dur": 3000},
+            # Direct child 2 (non-python runtime op)
+            {"ph": "X", "pid": 10, "tid": 10, "cat": "cpu_op", "name": "aten::copy_", "ts": 6000, "dur": 2500},
+            # Kernel event
+            {"ph": "X", "pid": 1, "tid": 3, "cat": "kernel", "name": "k1", "ts": 1000, "dur": 100},
+        ]
+    }
+    tp = tmp_path / "trace.json"
+    tp.write_text(json.dumps(trace), encoding="utf-8")
+    idx = TraceQueryIndex(tp)
+    out = idx.query("children_of", pattern="build_attn_metadata")
+    data = json.loads(out.split("\n", 1)[1])
+    assert data["parent_total_ms"] == 10.0
+    assert data["self_ms"] == 3.5  # 10.0 - (4.0 + 2.5)
+    direct_names = [c["name"] for c in data["top_direct_children"]]
+    assert "qsa.py(20): prepare_qsa" in direct_names
+    assert "aten::copy_" in direct_names
+    assert "aten::index_select" not in direct_names
+    leaf_names = [c["name"] for c in data["top_leaf_ops"]]
+    assert "aten::index_select" in leaf_names
+    assert "aten::copy_" in leaf_names
+
+
+def test_roofline_host_bound_markdown_expands_host_hotspots():
+    from op_agent.backends import get_profile
+    from op_agent.profiler import analyze_trace_events, render_roofline_markdown
+
+    events = [
+        {"ph": "X", "pid": 1, "tid": 3, "cat": "kernel", "name": "k_a", "ts": 0, "dur": 1000},
+        {"ph": "X", "pid": 1, "tid": 3, "cat": "kernel", "name": "k_b", "ts": 9000, "dur": 1000},
+        {"ph": "X", "pid": 100, "tid": 6321, "cat": "python_function", "name": "/ws/mamba.py(50): build_meta", "ts": 1000, "dur": 7500},
+        {"ph": "X", "pid": 100, "tid": 6321, "cat": "python_function", "name": "threading.py(323): wait", "ts": 1000, "dur": 7500},
+        {"ph": "X", "pid": 999, "tid": 6731, "cat": "", "name": "AscendCL@aclrtSynchronizeEvent", "ts": 2000, "dur": 5000},
+    ]
+    rep = analyze_trace_events(events, hw=get_profile("ascend-910b"), anchor_regex=None)
+    assert rep.idle_pct >= 40.0
+    md = render_roofline_markdown(rep)
+    assert "主机侧耗时剖析" in md
+    assert "build_meta" in md
+    assert "6321" in md
+    assert "threading.py" not in md
+    assert "aclrtSynchronizeEvent" in md
+    assert "6731" in md
+
+
 
 
 

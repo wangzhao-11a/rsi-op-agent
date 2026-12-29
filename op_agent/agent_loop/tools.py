@@ -140,14 +140,17 @@ TOOL_SCHEMAS: list[dict] = [
                 "Use action='summary' for wall/busy/idle/runtime stats, "
                 "'top_gaps' for aggregated idle gap pairs and largest single gaps, "
                 "'gap_context' (with optional before/after regex) to see overlapping host/runtime/python events inside gaps, "
-                "'top_kernels' for hottest device kernels, or 'search_events' (with regex pattern and optional cat)."
+                "'top_kernels' for hottest device kernels, "
+                "'search_events' (with regex pattern and optional cat), "
+                "'callers_of' (with pattern) to resolve thread-aware enclosing caller stacks (same pid+tid, then same tid, then cross-thread), or "
+                "'children_of' (with pattern) to inspect direct child spans, self_ms, and non-python leaf/runtime ops inside a slow host frame."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["summary", "top_gaps", "gap_context", "top_kernels", "search_events"],
+                        "enum": ["summary", "top_gaps", "gap_context", "top_kernels", "search_events", "callers_of", "children_of"],
                     },
                     "before": {"type": "string", "description": "Optional regex matching event before gap."},
                     "after": {"type": "string", "description": "Optional regex matching event after gap."},
