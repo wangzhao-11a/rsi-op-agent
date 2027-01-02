@@ -198,11 +198,18 @@ class NativeAgentEngine:
                     stderr=f"native_loop timed out after {self.cfg.codex.timeout_s:.0f}s (phase={phase}, turn={turn - 1})",
                 )
 
+            compacted, folded, total_chars = self.ctx_mgr.compact(messages)
+
             if force_finish_only:
                 active_tools = tools_for_names({"finish"})
             elif self.lcfg.hard_phase_mask:
                 allowed = set(_PHASE_ALLOWED_TOOLS.get(phase, set()))
-                if phase in (PHASE_IMPLEMENT, PHASE_VERIFY_REPAIR) and phase_turns >= self.lcfg.implement_read_turns and not allow_read_next_turn:
+                if (
+                    phase in (PHASE_IMPLEMENT, PHASE_VERIFY_REPAIR)
+                    and phase_turns >= self.lcfg.implement_read_turns
+                    and not allow_read_next_turn
+                    and folded == 0
+                ):
                     allowed.discard("read_file")
                 active_tools = tools_for_names(allowed)
             else:
@@ -211,7 +218,6 @@ class NativeAgentEngine:
             active_names = [((t.get("function") or {}).get("name") or "") for t in active_tools]
             active_name_set = set(active_names)
 
-            compacted, folded, total_chars = self.ctx_mgr.compact(messages)
             t0 = time.monotonic()
             try:
                 resp = self.provider.complete(compacted, active_tools)
@@ -251,9 +257,12 @@ class NativeAgentEngine:
             if not resp.tool_calls:
                 if resp.finish_reason == "length" and length_recoveries < 2:
                     length_recoveries += 1
+                    if folded > 0:
+                        allow_read_next_turn = True
                     nudge = (
                         "[Loop Controller] Your last output hit max_tokens without calling a tool. "
-                        "Call the next tool immediately with minimal prose."
+                        "Stop long reasoning and immediately issue ONE small, focused tool call "
+                        "(e.g. a compact edit_file hunk, read_file if context was folded, run_verify, or finish)."
                     )
                     messages.append({"role": "user", "content": nudge})
                     self.journal.emit("length_recovery", phase=phase, turn=turn, attempt=length_recoveries)

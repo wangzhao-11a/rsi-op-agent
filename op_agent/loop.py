@@ -350,10 +350,23 @@ class OpAgentLoop:
                 }
 
                 if reply.returncode != 0:
+                    partial_changed = [
+                        p for p in _changed_files(ws)
+                        if not _is_temp_path(p, verify_rel) and not p.endswith(".pyc") and "/__pycache__/" not in f"/{p}"
+                    ]
                     step_rec["outcome"] = "codex_error"
+                    step_rec["partial_changed"] = partial_changed
                     if reply.stderr:
                         step_rec["codex_stderr"] = reply.stderr[-500:]
                     trajectory.append(step_rec)
+                    err_tail = (reply.stderr or "").strip()[-200:]
+                    self.memory.add(
+                        "failure",
+                        scope={**base_scope, "op": current_op or "timeout"},
+                        summary=f"内层执行中断 (rc={reply.returncode}): {err_tail}; partial_files={partial_changed}",
+                        evidence={"returncode": reply.returncode, "partial_files": partial_changed, "stderr": err_tail},
+                        invalidators=["avoid repeating an overly large multi-file refactor inside one inner call; land one clean verifiable edit per call"],
+                    )
                     prior_attempts.append(f"假设#{h_idx} Codex 退出码 {reply.returncode}：{reply.stderr[-120:]}")
                     _reset_workspace(ws, verify_rel)
                     break

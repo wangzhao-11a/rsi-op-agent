@@ -269,3 +269,72 @@ def test_dynamic_step_budget_and_external_gate(tmp_path: Path):
     dec = runner.run(ws, ".op_agent/verify.py")
     assert not dec.passed
     assert dec.failed_gates == ["external_gate"]
+
+
+def test_read_file_stays_enabled_when_context_folded_and_timeout_persists_memory(tmp_path: Path):
+    from op_agent.agent_loop.engine import NativeAgentEngine
+    from op_agent.agent_loop.provider import LLMResponse, ToolCall
+    from op_agent.codex import CodexReply
+    from op_agent.config import AgentLoopConfig
+
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    big_file = "\n".join(f"LINE_{i} = {i}" for i in range(120)) + "\n"
+    (ws / "vllm_ascend" / "mod.py").write_text(big_file, encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=ws, check=True)
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+    seen_sets: list[set[str]] = []
+
+    class FoldProv:
+        def __init__(self):
+            self.calls = [
+                LLMResponse(tool_calls=[ToolCall("1", "read_file", json.dumps({"path": "vllm_ascend/mod.py", "start_line": 1, "end_line": 120}))]),
+                LLMResponse(tool_calls=[ToolCall("2", "read_file", json.dumps({"path": "vllm_ascend/mod.py", "start_line": 1, "end_line": 120}))]),
+                LLMResponse(tool_calls=[ToolCall("3", "read_file", json.dumps({"path": "vllm_ascend/mod.py", "start_line": 1, "end_line": 120}))]),
+                LLMResponse(tool_calls=[ToolCall("4", "finish", json.dumps({"action": "abandon", "op": "mod", "reason": "ok"}))]),
+            ]
+            self.i = 0
+
+        def complete(self, messages, tools):
+            seen_sets.append({t["function"]["name"] for t in tools})
+            r = self.calls[self.i]
+            self.i += 1
+            return r
+
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="native_loop", max_hypotheses=1, max_inner_iters=1),
+        agent_loop=AgentLoopConfig(
+            api_base="http://fake", model="m",
+            triage_max_turns=1, probe_max_turns=1, implement_max_turns=4, verify_max_turns=4,
+            implement_read_turns=0, max_context_chars=2500, keep_recent_turns=1, hard_phase_mask=True,
+        ),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    eng = NativeAgentEngine(cfg, provider=FoldProv(), sandbox=SandboxRunner(cfg.sandbox, cfg.gates, cfg.hw, mock_fn=lambda _w: (0, "")))
+    eng.propose(ws, "Go")
+    # Turn 3 is in IMPLEMENT with implement_read_turns=0, yet context was folded (>0), so read_file MUST stay available!
+    assert "read_file" in seen_sets[2]
+
+    # Timeout (rc=124) in OpAgentLoop must persist a failure note into memory
+    class TimeoutDriver:
+        def propose(self, workspace, prompt):
+            (workspace / "vllm_ascend" / "mod.py").write_text("EDITED = 1\n", encoding="utf-8")
+            return CodexReply(returncode=124, last_message="", stderr="native_loop timed out after 1200s")
+
+    mem_dir = tmp_path / "mem_timeout"
+    cfg2 = cfg.model_copy(update={"memory": MemoryConfig(root=str(mem_dir))})
+    loop = OpAgentLoop(cfg2, driver=TimeoutDriver())
+    res = loop.run(ws)
+    assert res.status == "exhausted"
+    fails = MemoryStore(mem_dir).load_kind("failure")
+    assert len(fails) == 1
+    assert "rc=124" in fails[0]["summary"] and "vllm_ascend/mod.py" in fails[0]["summary"]
+
