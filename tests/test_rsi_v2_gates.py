@@ -338,3 +338,60 @@ def test_read_file_stays_enabled_when_context_folded_and_timeout_persists_memory
     assert len(fails) == 1
     assert "rc=124" in fails[0]["summary"] and "vllm_ascend/mod.py" in fails[0]["summary"]
 
+
+def test_agent_abandon_does_not_poison_verified_facts_and_brief_guides_diffuse_host(tmp_path: Path):
+    from op_agent.brief import render_inner_brief
+    from op_agent.codex import CodexReply
+
+    ws = tmp_path / "repo"
+    (ws / "vllm_ascend").mkdir(parents=True)
+    (ws / "vllm_ascend" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=ws, check=True)
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+    class AbandonDriver:
+        def __init__(self):
+            self.n = 0
+
+        def propose(self, workspace, prompt):
+            self.n += 1
+            return CodexReply(
+                returncode=0,
+                last_message="",
+                card={"action": "abandon", "op": "hot_fn", "reason": f"speculation #{self.n}"},
+            )
+
+    mem_dir = tmp_path / "mem_abandon"
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="replay", max_hypotheses=1, max_inner_iters=1),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock")),
+        memory=MemoryConfig(root=str(mem_dir)),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    drv = AbandonDriver()
+    loop = OpAgentLoop(cfg, driver=drv)
+    assert loop.run(ws).status == "no_change"
+    assert loop.run(ws).status == "no_change"
+
+    store = MemoryStore(mem_dir)
+    raw_facts = store.load_kind("fact")
+    # Deduplicated to 1 audit entry and marked unverified so it never poisons future prompts
+    assert len(raw_facts) == 1
+    assert raw_facts[0]["status"] == "unverified"
+    md = store.render_markdown(cfg.scope())
+    assert "speculation" not in md
+    assert "暂无历史记忆" in md
+
+    brief_txt = render_inner_brief(
+        cfg, cfg.hw, "", "", md, hypothesis_idx=1, inner_iter=1,
+        step_budget={"base_tpot_ms": 18.13, "outer_tol_pct": 2.47, "required_gain_pct": 3.71, "effective_min_delta_ms": 0.672},
+    )
+    assert "弥散型主机瓶颈" in brief_txt
+    assert "上游只读包" in brief_txt
+
+

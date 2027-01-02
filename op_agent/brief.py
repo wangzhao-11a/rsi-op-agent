@@ -58,6 +58,7 @@ def render_inner_brief(
             f"- **整步收益与 Amdahl 上界硬门槛**：{tpot_s}{tol_s}；要求有效整步节省 **`≥ {eff_min_delta:.2f} ms/tok`**"
             + (f" 且 Trace Amdahl 理论收益上界 **`≥ {req_gain_pct:.1f}%`**" if req_gain_pct > 0 else "")
             + "。**只允许框架源码（`framework_patch`）或算子核函数（`operator_kernel`）优化，严禁改配置参数/启动脚本，严禁提交低于整步门槛的碎片微优化。**",
+            "- **弥散型主机瓶颈与上游只读路径原则**：若 trace 显示高 Host 空闲且高占比容器函数（墙钟占比 `≥ 15%`）由大量细碎小算子/Python 调度组成，**不要**因为单个叶子算子不足整步门槛就放弃——应对整个热容器函数/子流水线做整体合并优化（消除重复分配、拷贝、dtype 转换与同步，或用预分配缓冲区/向量化/融合核函数替换整段小算子序列），并在 `verify.py` 中将 `target_symbol` 指向该容器函数；若热点被调函数位于 `allowed_paths` 之外的上游只读包，可在 `allowed_paths` 内通过子类覆写、调用点替换或后端特化快路径实现等价加速。",
             "",
         ]
 
