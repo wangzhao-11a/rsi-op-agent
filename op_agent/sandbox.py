@@ -1,6 +1,7 @@
 """Exclusive device locking, sandbox execution, and 4-gate verification evaluator."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -185,6 +186,46 @@ def _has_structural_reduction(src: dict) -> bool:
     return False
 
 
+def _extract_code_identifiers(source: str) -> set[str] | None:
+    """Return Python code identifiers (excluding string literals/comments) referenced in verify.py."""
+    if not source or not source.strip():
+        return None
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    idents: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            idents.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            idents.add(node.attr)
+        elif isinstance(node, ast.FunctionDef):
+            idents.add(node.name)
+        elif isinstance(node, ast.AsyncFunctionDef):
+            idents.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            idents.add(node.name)
+        elif isinstance(node, ast.alias):
+            idents.add(node.name.split(".")[-1])
+            if node.asname:
+                idents.add(node.asname)
+    return idents
+
+
+def _extract_target_func_ident(target_symbol: str) -> str:
+    """Extract Python function identifier from a trace name like 'pkg/mod.py(156): prepare_attn'."""
+    sym = (target_symbol or "").strip()
+    if not sym:
+        return ""
+    if ": " in sym:
+        sym = sym.rsplit(": ", 1)[-1].strip()
+    sym = sym.rstrip("()")
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", sym):
+        return sym
+    return ""
+
+
 def evaluate_gates(
     report: dict | None,
     thresholds: GateThresholds,
@@ -193,6 +234,7 @@ def evaluate_gates(
     raw_output: str = "",
     step_budget: dict | None = None,
     trace_index=None,
+    verify_source: str = "",
 ) -> GateDecision:
     """Evaluate mandatory gates for both `kernel` and `framework` modes plus bubble regression guard."""
     if exit_code != 0:
@@ -389,10 +431,66 @@ def evaluate_gates(
     calls_per_tok = float(report.get("calls_per_tok", 1.0) or 1.0)
     speedup = None
     tok_delta_ms = None
+    tok_delta_capped_from: float | None = None
     structural_ok = is_framework and (_has_structural_reduction(report) or _has_structural_reduction(primary_case))
     if base_ms and cand_ms and cand_ms > 0:
         speedup = base_ms / cand_ms
         tok_delta_ms = (base_ms - cand_ms) * calls_per_tok
+
+    # Deterministic Trace-Backed Amdahl Upper-Bound Gate (anti-toy-microbench & anti-parent-spoofing)
+    amdahl_info: dict | None = None
+    amdahl_symbol_unbound = False
+    if thresholds.require_trace_amdahl and trace_index is not None:
+        target_sym = str(report.get("target_symbol") or "").strip()
+        if not target_sym:
+            amdahl_errs.append("missing report['target_symbol'] matching a profiled trace event")
+        else:
+            if is_framework and verify_source:
+                func_ident = _extract_target_func_ident(target_sym)
+                code_idents = _extract_code_identifiers(verify_source)
+                if func_ident and code_idents is not None and func_ident not in code_idents:
+                    amdahl_symbol_unbound = True
+                    amdahl_errs.append(
+                        f"target_symbol={target_sym!r} (func={func_ident!r}) is not called/referenced in verify.py; "
+                        f"set target_symbol to the tightest trace function actually benchmarked (do not borrow an unbenchmarked parent container)"
+                    )
+            try:
+                amdahl_info = trace_index.estimate_amdahl_bound(
+                    target_sym,
+                    measured_speedup=speedup or 1.0,
+                    baseline_ms=base_ms,
+                    steady_ms=cand_ms,
+                )
+            except Exception as exc:
+                amdahl_errs.append(f"trace Amdahl lookup failed for {target_sym!r}: {exc}")
+            else:
+                if amdahl_info.get("matched_count", 0) == 0:
+                    amdahl_errs.append(
+                        f"target_symbol={target_sym!r} matched 0 events in trace; provide an actual trace function/kernel name"
+                    )
+                else:
+                    # Guard against un-divided inner-loop amplification inside base_fn (e.g. looping 100x a 0.1ms leaf)
+                    t_avg = float(amdahl_info.get("target_avg_ms") or 0.0)
+                    if t_avg > 0.0 and base_ms and speedup and speedup > 1.0 and base_ms > 3.0 * t_avg:
+                        capped_delta = t_avg * (1.0 - 1.0 / speedup) * calls_per_tok
+                        if tok_delta_ms is not None and tok_delta_ms > capped_delta:
+                            tok_delta_capped_from = tok_delta_ms
+                            tok_delta_ms = capped_delta
+                    if required_gain_pct > 0.0 and amdahl_info.get("amdahl_max_gain_pct", 0.0) < required_gain_pct:
+                        eff_spd = amdahl_info.get("effective_speedup", amdahl_info.get("measured_speedup", 1.0))
+                        cap_note = (
+                            f" (container-capped from {amdahl_info['measured_speedup']:.2f}x; "
+                            f"bench_base={base_ms:.3f}ms vs trace_avg={amdahl_info.get('target_avg_ms', 0.0):.3f}ms)"
+                            if amdahl_info.get("container_capped")
+                            else ""
+                        )
+                        amdahl_errs.append(
+                            f"target_symbol={target_sym!r} wall_share={amdahl_info['target_share_pct']:.2f}% "
+                            f"@ eff_speedup={eff_spd:.2f}x{cap_note} => Amdahl upper bound "
+                            f"{amdahl_info['amdahl_max_gain_pct']:.2f}% < required {required_gain_pct:.2f}%"
+                        )
+
+    if base_ms and cand_ms and cand_ms > 0 and speedup is not None and tok_delta_ms is not None:
         if thresholds.enforce_step_impact:
             meets_perf = (speedup >= thresholds.min_speedup_ratio) and (tok_delta_ms >= effective_min_delta_ms)
             meets_struct = (
@@ -405,35 +503,13 @@ def evaluate_gates(
             meets_struct = structural_ok and (cand_ms <= base_ms)
         if not meets_perf and not meets_struct:
             op_word = "AND" if thresholds.enforce_step_impact else "or"
+            cap_hint = f" [trace-scale capped from {tok_delta_capped_from:.3f}ms]" if tok_delta_capped_from is not None else ""
             spd_errs.append(
                 f"primary M={primary_case.get('m')}: speedup={speedup:.3f}x (need >= {thresholds.min_speedup_ratio}x) "
-                f"{op_word} tok_delta={tok_delta_ms:.3f}ms (need >= {effective_min_delta_ms:.3f}ms)"
+                f"{op_word} tok_delta={tok_delta_ms:.3f}ms{cap_hint} (need >= {effective_min_delta_ms:.3f}ms)"
             )
     elif not (structural_ok and (thresholds.allow_structural_only or not thresholds.enforce_step_impact)):
         spd_errs.append("missing baseline_ms/steady_ms (or baseline_host_ms/host_wall_ms) on primary case")
-
-    # Deterministic Trace-Backed Amdahl Upper-Bound Gate (anti-toy-microbench)
-    amdahl_info: dict | None = None
-    if thresholds.require_trace_amdahl and trace_index is not None:
-        target_sym = str(report.get("target_symbol") or "").strip()
-        if not target_sym:
-            amdahl_errs.append("missing report['target_symbol'] matching a profiled trace event")
-        else:
-            try:
-                amdahl_info = trace_index.estimate_amdahl_bound(target_sym, measured_speedup=speedup or 1.0)
-            except Exception as exc:
-                amdahl_errs.append(f"trace Amdahl lookup failed for {target_sym!r}: {exc}")
-            else:
-                if amdahl_info.get("matched_count", 0) == 0:
-                    amdahl_errs.append(
-                        f"target_symbol={target_sym!r} matched 0 events in trace; provide an actual trace function/kernel name"
-                    )
-                elif required_gain_pct > 0.0 and amdahl_info.get("amdahl_max_gain_pct", 0.0) < required_gain_pct:
-                    amdahl_errs.append(
-                        f"target_symbol={target_sym!r} wall_share={amdahl_info['target_share_pct']:.2f}% "
-                        f"@ speedup={amdahl_info['measured_speedup']:.2f}x => Amdahl upper bound "
-                        f"{amdahl_info['amdahl_max_gain_pct']:.2f}% < required {required_gain_pct:.2f}%"
-                    )
 
     for c in cases:
         bm = c.get("baseline_ms")
@@ -490,7 +566,8 @@ def evaluate_gates(
         and trace_index is not None
         and "amdahl_headroom" in failed
         and (
-            not str(report.get("target_symbol") or "").strip()
+            amdahl_symbol_unbound
+            or not str(report.get("target_symbol") or "").strip()
             or amdahl_info is None
             or amdahl_info.get("matched_count", 0) == 0
         )
@@ -591,6 +668,7 @@ class SandboxRunner:
 
         rc, out = self.run_script_raw(workspace, verify_script_rel)
         report = parse_report_json(out)
+        verify_source = verify_path.read_text(encoding="utf-8", errors="replace")
         dec = evaluate_gates(
             report,
             self.thresholds,
@@ -599,6 +677,7 @@ class SandboxRunner:
             raw_output=out,
             step_budget=self.step_budget,
             trace_index=self.trace_index,
+            verify_source=verify_source,
         )
         if dec.passed and self.cfg.external_gate_cmd.strip():
             ext_rc, ext_out = self._run_external_gate(workspace)

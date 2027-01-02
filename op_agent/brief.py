@@ -95,7 +95,7 @@ def render_inner_brief(
         "   - `bench_abba_pair(base_fn, cand_fn, repeats=16, warmup=8, sync_after=True, flush_fn=None) -> dict`（交错 A-B-B-A 测速，返回 `baseline_ms` / `steady_ms` / `delta_ms` / `geomean_speedup` / `ci_lo` / `ci_hi` / `win_rate` / `baseline_cv_pct`）",
         "   支持两种自检报告模式（按实际改动类型自选）：",
         "   - **`\"mode\": \"kernel\"`**（单算子优化，默认）：需冷 L2 池、`M ∈ [" + bs_list + "]`、精度/入图/零 JIT/冷 L2 收益与多档不退化。",
-        "   - **`\"mode\": \"framework\"`**（调度/同步/拷贝/图切分/多算子融合减空泡）：不强制 384MB 冷池，允许 `\"exact_match\": true` 或数值精度达标，要求 `graph_ok`、零 JIT，且端到端/子图 host wall 或设备耗时达标。",
+        "   - **`\"mode\": \"framework\"`**（调度/同步/拷贝/图切分/多算子融合减空泡）：不强制 384MB 冷池，允许 `\"exact_match\": true` 或数值精度达标，要求 `graph_ok`、零 JIT，且端到端/子图 host wall 或设备耗时达标；`base_fn`/`cand_fn` 必须测**单次真实调用耗时**（若内部循环多次必须折算回单次），且 `target_symbol` 必须指向 `verify.py` 实际调用并测速的最紧致 trace 函数（严禁挂未在 `verify.py` 中调用的父容器名借壳）。",
         "   报告 JSON 示例（所有 `*_ms` 字段单位均为**毫秒 ms**；注意 `bench_*` 中 `bench_host_wall`/`bench_cold_pool_graph` 返回**微秒 us** 需 `/ 1000.0`，`bench_abba_pair` 直接返回 **毫秒 ms**）：",
         "   ```json",
         "   {",

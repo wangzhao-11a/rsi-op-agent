@@ -445,4 +445,100 @@ def test_amdahl_matches_literal_parentheses_and_zero_match_is_not_fatal_headroom
     assert dec.fatal_headroom is False
 
 
+def test_anti_parent_spoofing_container_cap_and_trace_scale_cap(tmp_path: Path):
+    # Trace: 10 steps, wall=1000ms.
+    # parent_container: 10 calls x 40ms = 400ms (40% wall)
+    # big_child:        10 calls x 12ms = 120ms (12% wall)
+    # tiny_leaf:        10 calls x 1.5ms = 15ms (1.5% wall)
+    events = [{"name": "MatMulKernel", "cat": "kernel", "ph": "X", "ts": 0, "dur": 1000000, "pid": "1", "tid": "3", "args": {"Task Type": "AI_CORE"}}]
+    for i in range(10):
+        t0 = i * 100000
+        events.append({"name": "pkg/mod.py(10): parent_container", "cat": "python_function", "ph": "X", "ts": t0, "dur": 40000, "pid": "1", "tid": "10"})
+        events.append({"name": "pkg/mod.py(50): big_child", "cat": "python_function", "ph": "X", "ts": t0 + 1000, "dur": 12000, "pid": "1", "tid": "10"})
+        events.append({"name": "pkg/mod.py(90): tiny_leaf", "cat": "python_function", "ph": "X", "ts": t0 + 20000, "dur": 1500, "pid": "1", "tid": "10"})
+    trace_path = tmp_path / "trace_spoof.json"
+    trace_path.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+    idx = TraceQueryIndex(trace_path)
+    hw = get_profile("ascend-910b")
+    th = GateThresholds(
+        require_cold_l2=False,
+        enforce_step_impact=True,
+        min_tok_delta_ms=0.60,
+        min_step_gain_pct=3.5,
+        require_trace_amdahl=True,
+        require_abba_stats=True,
+    )
+
+    # Case 1: Spoofing parent_container while verify.py only calls tiny_leaf (AST check catches string-only reference!)
+    spoof_verify_src = (
+        "def run():\n"
+        "    out = tiny_leaf()\n"
+        "    report = {'target_symbol': 'pkg/mod.py(10): parent_container'}\n"
+    )
+    spoof_rep = {
+        "mode": "framework",
+        "target_symbol": "pkg/mod.py(10): parent_container",
+        "primary_m": 1,
+        "jit_warnings": 0,
+        "abba": {
+            "repeats": 16, "baseline_ms": 6.0, "steady_ms": 0.1, "delta_ms": 5.9,
+            "geomean_speedup": 60.0, "ci_lo": 58.0, "ci_hi": 62.0, "win_rate": 1.0, "baseline_cv_pct": 1.0,
+        },
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 0.2, "steady_ms": 0.1, "baseline_ms": 6.0}],
+    }
+    dec1 = evaluate_gates(spoof_rep, th, hw, trace_index=idx, verify_source=spoof_verify_src)
+    assert not dec1.passed
+    assert "amdahl_headroom" in dec1.failed_gates
+    assert dec1.fatal_headroom is False  # repairable so agent sets tight symbol
+
+    # Case 2: Honest tiny_leaf with container-capped Amdahl (even if verify.py mentions parent_container!)
+    # Honest 1-call tiny_leaf: 1.5ms -> 0.05ms (delta=1.45ms). On 40ms parent_container -> eff_speedup = 40 / 38.55 = 1.038x -> Amdahl = 1.45% < 3.5%!
+    honest_tiny_rep = {
+        "mode": "framework",
+        "target_symbol": "pkg/mod.py(10): parent_container",
+        "primary_m": 1,
+        "jit_warnings": 0,
+        "abba": {
+            "repeats": 16, "baseline_ms": 1.5, "steady_ms": 0.05, "delta_ms": 1.45,
+            "geomean_speedup": 30.0, "ci_lo": 28.0, "ci_hi": 32.0, "win_rate": 1.0, "baseline_cv_pct": 1.0,
+        },
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 0.1, "steady_ms": 0.05, "baseline_ms": 1.5}],
+    }
+    dec2 = evaluate_gates(honest_tiny_rep, th, hw, trace_index=idx, verify_source="parent_container()\n")
+    assert not dec2.passed
+    assert dec2.failed_gates == ["amdahl_headroom"]
+    assert dec2.fatal_headroom is True
+    assert dec2.details["amdahl"]["container_capped"] is True
+    assert dec2.details["amdahl"]["amdahl_max_gain_pct"] < 2.0
+
+    # Case 3: Loop-inflated tiny_leaf with tight target_symbol='tiny_leaf' -> trace-scale caps tok_delta AND Amdahl blocks (1.5% < 3.5%)
+    inflated_tiny_rep = {
+        **spoof_rep,
+        "target_symbol": "pkg/mod.py(90): tiny_leaf",
+    }
+    dec3 = evaluate_gates(inflated_tiny_rep, th, hw, trace_index=idx, verify_source="tiny_leaf()\n")
+    assert not dec3.passed
+    assert "amdahl_headroom" in dec3.failed_gates
+    assert dec3.details["tok_delta_ms"] <= 1.5
+
+    # Case 4: Legitimate big_child optimization (8.0ms -> 0.5ms, delta=7.5ms) passes cleanly!
+    legit_rep = {
+        "mode": "framework",
+        "target_symbol": "pkg/mod.py(50): big_child",
+        "primary_m": 1,
+        "jit_warnings": 0,
+        "abba": {
+            "repeats": 16, "baseline_ms": 8.0, "steady_ms": 0.5, "delta_ms": 7.5,
+            "geomean_speedup": 16.0, "ci_lo": 15.0, "ci_hi": 17.0, "win_rate": 1.0, "baseline_cv_pct": 1.0,
+        },
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 0.6, "steady_ms": 0.5, "baseline_ms": 8.0}],
+    }
+    dec4 = evaluate_gates(legit_rep, th, hw, trace_index=idx, verify_source="big_child()\n")
+    assert dec4.passed
+    # 8.0ms >= 0.35 * 12.0ms -> not container-capped (accounts for profiler overhead), Amdahl ~11.25% >= 3.5%
+    assert dec4.details["amdahl"]["container_capped"] is False
+    assert dec4.details["amdahl"]["amdahl_max_gain_pct"] >= 10.0
+
+
+
 

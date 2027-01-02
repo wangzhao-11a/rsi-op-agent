@@ -819,8 +819,19 @@ class TraceQueryIndex:
             self._all_by_tid[tid] = (items, [x[0] for x in items])
         self._loaded = True
 
-    def estimate_amdahl_bound(self, target_symbol: str, measured_speedup: float = 2.0) -> dict:
-        """Deterministically compute merged trace wall-time share and Amdahl E2E upper bound for target_symbol."""
+    def estimate_amdahl_bound(
+        self,
+        target_symbol: str,
+        measured_speedup: float = 2.0,
+        baseline_ms: float | None = None,
+        steady_ms: float | None = None,
+    ) -> dict:
+        """Deterministically compute merged trace wall-time share and Amdahl E2E upper bound for target_symbol.
+
+        When ``baseline_ms`` and ``steady_ms`` are provided and ``baseline_ms < target_avg_ms``,
+        caps the effective speedup of ``target_symbol`` by treating ``(target_avg_ms - baseline_ms)``
+        as unbenchmarked unchanged work (making Amdahl invariant to parent-container borrowing).
+        """
         self._ensure_loaded()
         rep = self._report
         assert rep is not None
@@ -829,10 +840,14 @@ class TraceQueryIndex:
             return {
                 "target_symbol": "",
                 "matched_count": 0,
+                "merged_spans": 0,
                 "target_union_ms": 0.0,
+                "target_avg_ms": 0.0,
                 "trace_wall_ms": round(rep.span_ms, 3),
                 "target_share_pct": 0.0,
                 "measured_speedup": round(float(measured_speedup), 4),
+                "effective_speedup": round(max(1.0, float(measured_speedup)), 4),
+                "container_capped": False,
                 "amdahl_max_gain_pct": 0.0,
             }
         intervals: list[tuple[float, float]] = []
@@ -849,14 +864,19 @@ class TraceQueryIndex:
             return {
                 "target_symbol": sym,
                 "matched_count": 0,
+                "merged_spans": 0,
                 "target_union_ms": 0.0,
+                "target_avg_ms": 0.0,
                 "trace_wall_ms": round(rep.span_ms, 3),
                 "target_share_pct": 0.0,
                 "measured_speedup": round(float(measured_speedup), 4),
+                "effective_speedup": round(max(1.0, float(measured_speedup)), 4),
+                "container_capped": False,
                 "amdahl_max_gain_pct": 0.0,
             }
         intervals.sort()
         union_us = 0.0
+        merged_spans = 1
         cur_s, cur_e = intervals[0]
         for s, e_end in intervals[1:]:
             if s <= cur_e:
@@ -865,19 +885,38 @@ class TraceQueryIndex:
             else:
                 union_us += max(0.0, cur_e - cur_s)
                 cur_s, cur_e = s, e_end
+                merged_spans += 1
         union_us += max(0.0, cur_e - cur_s)
         target_union_ms = union_us / 1000.0
+        target_avg_ms = target_union_ms / max(1, merged_spans)
         span_ms = rep.span_ms
         share_pct = min(100.0, (100.0 * target_union_ms / span_ms)) if span_ms > 0 else 0.0
         spd = max(1.0, float(measured_speedup))
-        amdahl_pct = share_pct * (1.0 - 1.0 / spd)
+        eff_spd = spd
+        container_capped = False
+        if (
+            baseline_ms is not None
+            and steady_ms is not None
+            and float(baseline_ms) > 0.0
+            and float(steady_ms) > 0.0
+            and float(baseline_ms) < 0.35 * target_avg_ms
+        ):
+            delta_ms = max(0.0, float(baseline_ms) - float(steady_ms))
+            cand_container_ms = max(target_avg_ms - delta_ms, float(steady_ms))
+            eff_spd = max(1.0, min(spd, target_avg_ms / cand_container_ms))
+            container_capped = eff_spd < spd - 1e-6
+        amdahl_pct = share_pct * (1.0 - 1.0 / eff_spd)
         return {
             "target_symbol": sym,
             "matched_count": len(intervals),
+            "merged_spans": merged_spans,
             "target_union_ms": round(target_union_ms, 3),
+            "target_avg_ms": round(target_avg_ms, 4),
             "trace_wall_ms": round(span_ms, 3),
             "target_share_pct": round(share_pct, 2),
             "measured_speedup": round(float(measured_speedup), 4),
+            "effective_speedup": round(eff_spd, 4),
+            "container_capped": container_capped,
             "amdahl_max_gain_pct": round(amdahl_pct, 2),
         }
 
