@@ -395,3 +395,54 @@ def test_agent_abandon_does_not_poison_verified_facts_and_brief_guides_diffuse_h
     assert "上游只读包" in brief_txt
 
 
+def test_amdahl_matches_literal_parentheses_and_zero_match_is_not_fatal_headroom(tmp_path: Path):
+    trace_path = tmp_path / "trace_parens.json"
+    trace_path.write_text(
+        json.dumps({
+            "traceEvents": [
+                {"name": "pkg/mod.py(156): prepare_attn", "cat": "python_function", "ph": "X", "ts": 0, "dur": 40000, "pid": "1", "tid": "10"},
+                {"name": "MatMulKernel", "cat": "kernel", "ph": "X", "ts": 0, "dur": 100000, "pid": "1", "tid": "3", "args": {"Task Type": "AI_CORE"}},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    idx = TraceQueryIndex(trace_path)
+    # 1. Exact literal trace name containing regex metacharacters "(156)" MUST match
+    hit = idx.estimate_amdahl_bound("pkg/mod.py(156): prepare_attn", measured_speedup=2.0)
+    assert hit["matched_count"] == 1
+    assert hit["target_share_pct"] == 40.0
+    assert hit["amdahl_max_gain_pct"] == 20.0
+
+    # 2. Shifted line number "(162)" after editing file MUST still match via relaxed fallback
+    shifted = idx.estimate_amdahl_bound("pkg/mod.py(162): prepare_attn", measured_speedup=2.0)
+    assert shifted["matched_count"] == 1
+    assert shifted["target_share_pct"] == 40.0
+
+    # 3. Genuine symbol typo (matched_count == 0) must fail amdahl_headroom WITHOUT setting fatal_headroom=True
+    hw = get_profile("ascend-910b")
+    th = GateThresholds(
+        require_cold_l2=False,
+        enforce_step_impact=True,
+        min_tok_delta_ms=0.5,
+        min_step_gain_pct=3.5,
+        require_trace_amdahl=True,
+        require_abba_stats=True,
+    )
+    rep = {
+        "mode": "framework",
+        "target_symbol": "nonexistent_typo_symbol",
+        "primary_m": 1,
+        "jit_warnings": 0,
+        "abba": {
+            "repeats": 12, "baseline_ms": 3.0, "steady_ms": 0.25, "delta_ms": 2.75,
+            "geomean_speedup": 12.0, "ci_lo": 11.5, "ci_hi": 12.5, "win_rate": 1.0, "baseline_cv_pct": 1.1,
+        },
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 0.3, "steady_ms": 0.25, "baseline_ms": 3.0}],
+    }
+    dec = evaluate_gates(rep, th, hw, trace_index=idx)
+    assert not dec.passed
+    assert dec.failed_gates == ["amdahl_headroom"]
+    assert dec.fatal_headroom is False
+
+
+

@@ -485,8 +485,23 @@ def evaluate_gates(
     )
 
     passed = not failed
+    amdahl_lookup_miss = bool(
+        thresholds.require_trace_amdahl
+        and trace_index is not None
+        and "amdahl_headroom" in failed
+        and (
+            not str(report.get("target_symbol") or "").strip()
+            or amdahl_info is None
+            or amdahl_info.get("matched_count", 0) == 0
+        )
+    )
     headroom_only = bool(failed) and set(failed) <= {"speedup", "amdahl_headroom"}
-    fatal_headroom = headroom_only and not reg_errs and (True if is_framework else cold_l2)
+    fatal_headroom = (
+        headroom_only
+        and not reg_errs
+        and not amdahl_lookup_miss
+        and (True if is_framework else cold_l2)
+    )
     if passed:
         prefix = "ALL GATES PASSED [framework]" if is_framework else "ALL 4 GATES PASSED"
         if speedup is not None and tok_delta_ms is not None:

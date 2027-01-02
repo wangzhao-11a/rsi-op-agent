@@ -702,10 +702,12 @@ def render_roofline_markdown(report: ProfileReport) -> str:
 def _match_text(text: str, needle: str) -> bool:
     if not needle:
         return True
+    if needle.lower() in text.lower():
+        return True
     try:
         return re.search(needle, text, re.IGNORECASE) is not None
     except re.error:
-        return needle.lower() in text.lower()
+        return False
 
 
 class TraceQueryIndex:
@@ -837,6 +839,12 @@ class TraceQueryIndex:
         for e in self._all_x_events:
             if _match_text(e["name"], sym):
                 intervals.append((e["ts"], e["end"]))
+        if not intervals and re.search(r"\(\d+\):", sym):
+            # Fallback if source edits shifted the line number in "path/file.py(123): func"
+            relaxed = re.sub(r"\\\(\d+\\\):", r"\\(\\d+\\):", re.escape(sym))
+            for e in self._all_x_events:
+                if _match_text(e["name"], relaxed):
+                    intervals.append((e["ts"], e["end"]))
         if not intervals:
             return {
                 "target_symbol": sym,
