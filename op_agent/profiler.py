@@ -817,6 +817,62 @@ class TraceQueryIndex:
             self._all_by_tid[tid] = (items, [x[0] for x in items])
         self._loaded = True
 
+    def estimate_amdahl_bound(self, target_symbol: str, measured_speedup: float = 2.0) -> dict:
+        """Deterministically compute merged trace wall-time share and Amdahl E2E upper bound for target_symbol."""
+        self._ensure_loaded()
+        rep = self._report
+        assert rep is not None
+        sym = (target_symbol or "").strip()
+        if not sym:
+            return {
+                "target_symbol": "",
+                "matched_count": 0,
+                "target_union_ms": 0.0,
+                "trace_wall_ms": round(rep.span_ms, 3),
+                "target_share_pct": 0.0,
+                "measured_speedup": round(float(measured_speedup), 4),
+                "amdahl_max_gain_pct": 0.0,
+            }
+        intervals: list[tuple[float, float]] = []
+        for e in self._all_x_events:
+            if _match_text(e["name"], sym):
+                intervals.append((e["ts"], e["end"]))
+        if not intervals:
+            return {
+                "target_symbol": sym,
+                "matched_count": 0,
+                "target_union_ms": 0.0,
+                "trace_wall_ms": round(rep.span_ms, 3),
+                "target_share_pct": 0.0,
+                "measured_speedup": round(float(measured_speedup), 4),
+                "amdahl_max_gain_pct": 0.0,
+            }
+        intervals.sort()
+        union_us = 0.0
+        cur_s, cur_e = intervals[0]
+        for s, e_end in intervals[1:]:
+            if s <= cur_e:
+                if e_end > cur_e:
+                    cur_e = e_end
+            else:
+                union_us += max(0.0, cur_e - cur_s)
+                cur_s, cur_e = s, e_end
+        union_us += max(0.0, cur_e - cur_s)
+        target_union_ms = union_us / 1000.0
+        span_ms = rep.span_ms
+        share_pct = min(100.0, (100.0 * target_union_ms / span_ms)) if span_ms > 0 else 0.0
+        spd = max(1.0, float(measured_speedup))
+        amdahl_pct = share_pct * (1.0 - 1.0 / spd)
+        return {
+            "target_symbol": sym,
+            "matched_count": len(intervals),
+            "target_union_ms": round(target_union_ms, 3),
+            "trace_wall_ms": round(span_ms, 3),
+            "target_share_pct": round(share_pct, 2),
+            "measured_speedup": round(float(measured_speedup), 4),
+            "amdahl_max_gain_pct": round(amdahl_pct, 2),
+        }
+
     def query(
         self,
         action: str,
@@ -827,6 +883,7 @@ class TraceQueryIndex:
         min_gap_us: float = 50.0,
         max_gap_us: float = 50000.0,
         limit: int = 15,
+        speedup: float = 2.0,
     ) -> str:
         self._ensure_loaded()
         lim = max(1, min(50, int(limit or 15)))
@@ -1103,7 +1160,13 @@ class TraceQueryIndex:
             }
             return "[query_trace: children_of]\n" + json.dumps(payload, ensure_ascii=False, indent=2)
 
+        if act == "amdahl_check":
+            if not pattern:
+                return "ERROR: amdahl_check requires a non-empty 'pattern'"
+            res = self.estimate_amdahl_bound(pattern, measured_speedup=speedup)
+            return "[query_trace: amdahl_check]\n" + json.dumps(res, ensure_ascii=False, indent=2)
+
         return (
             f"ERROR: unknown query_trace action {action!r}; valid: "
-            "summary, top_gaps, gap_context, top_kernels, search_events, callers_of, children_of"
+            "summary, top_gaps, gap_context, top_kernels, search_events, callers_of, children_of, amdahl_check"
         )

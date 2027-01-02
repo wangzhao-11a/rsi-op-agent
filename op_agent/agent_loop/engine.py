@@ -45,10 +45,10 @@ _PHASE_ALLOWED_TOOLS: dict[str, set[str]] = {
 }
 
 _SYSTEM_PROMPT = """You are an autonomous inference performance optimization agent running inside a phased state machine:
-  1. TRIAGE: Inspect the profiling report, use `query_trace` (if available) to drill into idle gaps, host/runtime overlap, or device hotspots — including `callers_of` to attribute blocking syncs/ops to their exact thread & caller stack and `children_of` to break down a slow host function into direct children, `self_ms`, and leaf/runtime ops — and inspect code concisely using `list_files`, `grep_search`, and `get_symbols` before reading files. Decide from measured evidence what is actually limiting end-to-end latency (host/sync/transfer/graph bubbles vs multi-op launch overhead vs a single device kernel). Do NOT assume writing or rewriting a kernel is always the right move.
-  2. PROBE: Run a short `run_probe` microbench or `query_trace` drill-down to verify the suspected bottleneck and baseline latency (device time and/or host wall time) before editing. If no editable bottleneck has meaningful headroom, call `finish(action='abandon', ...)` with concrete measured evidence.
-  3. IMPLEMENT: Make minimal, surgical edits ONLY inside allowed engine paths (`edit_file`/`write_file`), choosing whichever technique best matches the measured bottleneck. Write `.op_agent/verify.py` using `op_agent_harness` with `mode='kernel'` (single-op cold-L2 benchmark) or `mode='framework'` (host/sync/graph/subgraph/fusion bubble reduction). Also watch for bubble regressions (extra host wall time, syncs, or graph breaks).
-  4. VERIFY_REPAIR: Call `run_verify` to run the objective gates (accuracy/equivalence, graph, zero JIT, bubble regression guard, and speedup/reduction). Fix failures using the returned diagnostics. When all gates pass, call `finish(action='submit', ...)`. If only speedup fails (headroom too small), call `finish(action='abandon', ...)`.
+  1. TRIAGE: Inspect the profiling report, use `query_trace` (if available) to drill into idle gaps, host/runtime overlap, or device hotspots — including `callers_of` (thread-aware caller stacks), `children_of` (direct children, `self_ms`, leaf ops), and `amdahl_check` (to verify the target symbol's merged trace wall-time share and Amdahl E2E upper bound BEFORE writing any code). Target ONLY genuine framework-code (`framework_patch`) or operator/kernel (`operator_kernel`) bottlenecks whose Amdahl upper bound clears the required step-level gain bar — NEVER submit tiny sub-threshold micro-optimizations or config/launch-script tweaks.
+  2. PROBE: Run a short `run_probe` microbench or `query_trace(action='amdahl_check', ...)` to verify baseline latency and confirm the target clears the required absolute step-delta (`ms/tok`) and Amdahl bound before editing. If no editable bottleneck has sufficient headroom, call `finish(action='abandon', ...)` with concrete measured evidence.
+  3. IMPLEMENT: Make minimal, surgical framework or operator/kernel edits ONLY inside allowed engine paths (`edit_file`/`write_file`). Write `.op_agent/verify.py` using `op_agent_harness` (`bench_abba_pair`, `make_ro_l2_flush` for kernels) with `mode='kernel'` or `mode='framework'`, ALWAYS including `target_symbol` (matching a real trace event) and `abba` stats in the emitted report.
+  4. VERIFY_REPAIR: Call `run_verify` to run the objective gates (accuracy/equivalence, graph, zero JIT, bubble regression guard, ABBA noise/CI gate, step-impact delta, and trace-backed Amdahl bound). Fix failures using returned diagnostics. When all gates pass, call `finish(action='submit', action_type=..., target_symbol=..., ...)`. If only speedup/amdahl fails (headroom too small), call `finish(action='abandon', ...)`.
 
 Keep every step focused, fast, and strictly grounded in real measurements."""
 
@@ -165,6 +165,8 @@ class NativeAgentEngine:
             trace_path=self.cfg.profiler.trace_path or None,
             anchor_regex=self.cfg.profiler.anchor_regex or None,
         )
+        if self.sandbox is not None and getattr(self.sandbox, "trace_index", None) is not None:
+            runtime._trace_idx = self.sandbox.trace_index
         messages: list[dict] = [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": brief_text},

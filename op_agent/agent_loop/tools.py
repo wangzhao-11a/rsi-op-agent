@@ -142,21 +142,23 @@ TOOL_SCHEMAS: list[dict] = [
                 "'gap_context' (with optional before/after regex) to see overlapping host/runtime/python events inside gaps, "
                 "'top_kernels' for hottest device kernels, "
                 "'search_events' (with regex pattern and optional cat), "
-                "'callers_of' (with pattern) to resolve thread-aware enclosing caller stacks (same pid+tid, then same tid, then cross-thread), or "
-                "'children_of' (with pattern) to inspect direct child spans, self_ms, and non-python leaf/runtime ops inside a slow host frame."
+                "'callers_of' (with pattern) to resolve thread-aware enclosing caller stacks (same pid+tid, then same tid, then cross-thread), "
+                "'children_of' (with pattern) to inspect direct child spans, self_ms, and non-python leaf/runtime ops inside a slow host frame, or "
+                "'amdahl_check' (with pattern and optional speedup) to compute the target symbol's merged trace wall-time share and deterministic Amdahl E2E upper bound BEFORE editing."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["summary", "top_gaps", "gap_context", "top_kernels", "search_events", "callers_of", "children_of"],
+                        "enum": ["summary", "top_gaps", "gap_context", "top_kernels", "search_events", "callers_of", "children_of", "amdahl_check"],
                     },
                     "before": {"type": "string", "description": "Optional regex matching event before gap."},
                     "after": {"type": "string", "description": "Optional regex matching event after gap."},
-                    "pattern": {"type": "string", "description": "Optional regex for search_events."},
+                    "pattern": {"type": "string", "description": "Optional regex for search_events / callers_of / children_of / amdahl_check."},
                     "cat": {"type": "string", "description": "Optional category/Task Type filter for search_events."},
                     "min_gap_us": {"type": "number", "description": "Minimum gap microseconds (default 50)."},
+                    "speedup": {"type": "number", "description": "Hypothesized speedup ratio for amdahl_check (default 2.0)."},
                     "limit": {"type": "integer", "description": "Max entries to return (default 15, max 50)."},
                 },
                 "required": ["action"],
@@ -195,6 +197,15 @@ TOOL_SCHEMAS: list[dict] = [
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["submit", "abandon"]},
+                    "action_type": {
+                        "type": "string",
+                        "enum": ["framework_patch", "operator_kernel"],
+                        "description": "Whether this code edit targets inference framework runtime/scheduling or an operator/kernel.",
+                    },
+                    "target_symbol": {
+                        "type": "string",
+                        "description": "Exact trace function or kernel name targeted by this optimization (must appear in trace).",
+                    },
                     "id": {"type": "string"},
                     "op": {"type": "string"},
                     "hypothesis": {"type": "string"},
@@ -538,6 +549,7 @@ class OperatorToolRuntime:
                 cat=str(args.get("cat") or ""),
                 min_gap_us=float(args.get("min_gap_us") or 50.0),
                 limit=int(args.get("limit") or 15),
+                speedup=float(args.get("speedup") or 2.0),
             )
             return ToolResult(out[:_MAX_TOOL_OUTPUT_CHARS], is_read_only=True)
         except Exception as exc:
@@ -569,7 +581,7 @@ class OperatorToolRuntime:
         if name == "finish":
             card: dict = {
                 k: str(args[k])
-                for k in ("action", "id", "op", "hypothesis", "expected", "reason")
+                for k in ("action", "action_type", "target_symbol", "id", "op", "hypothesis", "expected", "reason")
                 if k in args and args[k] is not None
             }
             cited = args.get("cited_memory_ids")

@@ -217,6 +217,46 @@ class OpAgentLoop:
             return Path(pcfg.report_path).read_text(encoding="utf-8")
         return ""
 
+    def _extract_step_budget(self, ctx: dict) -> dict | None:
+        """Compute dynamic step-level minimum savings from outer RSI_CONTEXT & calibrated state.json."""
+        bms = ctx.get("best_metrics_seconds") or {}
+        if not isinstance(bms, dict) or not bms:
+            return None
+        primary_name = "W0" if "W0" in bms else next(iter(bms))
+        wm = bms.get(primary_name) or {}
+        tpot_s = wm.get("tpot")
+        if not isinstance(tpot_s, (int, float)) or tpot_s <= 0:
+            return None
+        base_tpot_ms = float(tpot_s) * 1000.0
+        outer_tol_pct = 0.0
+        run_dir = ctx.get("run_dir")
+        if run_dir:
+            sp = Path(run_dir) / "state.json"
+            if sp.exists():
+                try:
+                    st = json.loads(sp.read_text(encoding="utf-8"))
+                    rms = ((st.get("noise") or {}).get(primary_name) or {}).get("rms") or {}
+                    e2e_rms = rms.get("e2e")
+                    if isinstance(e2e_rms, (int, float)) and e2e_rms > 0:
+                        outer_tol_pct = round(100.0 * float(e2e_rms) * 1.5, 2)
+                except Exception:
+                    pass
+        required_gain_pct = max(
+            float(self.cfg.gates.min_step_gain_pct),
+            outer_tol_pct * float(self.cfg.gates.outer_tol_multiplier),
+        )
+        effective_min_delta_ms = max(
+            float(self.cfg.gates.min_tok_delta_ms),
+            base_tpot_ms * (required_gain_pct / 100.0),
+        )
+        return {
+            "primary_workload": primary_name,
+            "base_tpot_ms": round(base_tpot_ms, 3),
+            "outer_tol_pct": outer_tol_pct,
+            "required_gain_pct": round(required_gain_pct, 2),
+            "effective_min_delta_ms": round(effective_min_delta_ms, 3),
+        }
+
     def _save_trajectory(self, result: LoopResult) -> Path:
         out_dir = Path(self.cfg.artifacts_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -236,19 +276,31 @@ class OpAgentLoop:
         verify_rel = self.cfg.engine.verify_script_rel
         base_scope = self.cfg.scope()
 
-        # 1. Ingest outer ledger if passed via RSI_CONTEXT
+        # 1. Ingest outer ledger & extract dynamic step budget if passed via RSI_CONTEXT
         ingested = {"facts": 0, "failures": 0, "recipes": 0}
+        step_budget: dict | None = None
         if rsi_context_path and Path(rsi_context_path).exists():
             ctx = json.loads(Path(rsi_context_path).read_text(encoding="utf-8"))
             ledger = ctx.get("ledger")
             if ledger:
                 ingested = ingest_rsi_ledger(self.memory, ledger, base_scope)
+            step_budget = self._extract_step_budget(ctx)
 
         outer_brief = ""
         if rsi_brief_path and Path(rsi_brief_path).exists():
             outer_brief = Path(rsi_brief_path).read_text(encoding="utf-8")
 
         roofline_md = self._load_roofline_md(ws)
+        trace_idx = None
+        if self.cfg.profiler.trace_path and Path(self.cfg.profiler.trace_path).exists():
+            trace_idx = profiler.TraceQueryIndex(
+                self.cfg.profiler.trace_path,
+                hw=self.hw,
+                anchor_regex=self.cfg.profiler.anchor_regex or None,
+            )
+        if self.sandbox is not None:
+            self.sandbox.step_budget = step_budget
+            self.sandbox.trace_index = trace_idx
         deadline = time.monotonic() + float(self.cfg.codex.timeout_s)
         trajectory: list[dict] = []
         prior_attempts: list[str] = []
@@ -285,6 +337,7 @@ class OpAgentLoop:
                     last_decision=last_decision,
                     last_diff_stat=last_diff_stat,
                     prior_attempts=prior_attempts,
+                    step_budget=step_budget,
                 )
                 reply = self.driver.propose(ws, prompt)
                 card = dict(reply.card or {})
@@ -364,12 +417,17 @@ class OpAgentLoop:
                     _cleanup_temp(ws, verify_rel)
                     cited_ids = list(card.get("cited_memory_ids") or [])
                     if cited_ids:
-                        self.memory.record_attribution(cited_ids, "win", op=current_op, details={"summary": decision.summary})
+                        # InferRSI rule: inner gate pass is NOT an outer win; record neutral 'submitted' only.
+                        self.memory.record_attribution(cited_ids, "submitted", op=current_op, details={"summary": decision.summary})
                     out_card = {
                         "id": card.get("id") or f"op-h{h_idx}",
                         "hypothesis": card.get("hypothesis") or f"Verified via 4-gate sandbox ({decision.summary})",
                         "expected": card.get("expected") or decision.summary,
                     }
+                    if card.get("action_type"):
+                        out_card["action_type"] = card["action_type"]
+                    if card.get("target_symbol"):
+                        out_card["target_symbol"] = card["target_symbol"]
                     if cited_ids:
                         out_card["cited_memory_ids"] = cited_ids
                     if rsi_card_path:

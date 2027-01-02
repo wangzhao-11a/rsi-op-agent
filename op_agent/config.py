@@ -85,6 +85,7 @@ class SandboxConfig(BaseModel):
     python_bin: str = "python3"
     timeout_s: float = Field(default=300.0, gt=0)
     lock_file: str = ".op_agent_device.lock"
+    external_gate_cmd: str = ""
 
 
 class GateThresholds(BaseModel):
@@ -101,6 +102,13 @@ class GateThresholds(BaseModel):
     max_host_regression_ratio: float = Field(default=1.05, ge=1.0)
     require_cold_l2: bool = True
     required_batch_sizes: list[int] = Field(default_factory=lambda: [1, 2, 4, 8, 16, 32])
+    enforce_step_impact: bool = False
+    allow_structural_only: bool = True
+    min_step_gain_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    outer_tol_multiplier: float = Field(default=2.0, ge=0.0)
+    require_trace_amdahl: bool = False
+    require_abba_stats: bool = False
+    max_baseline_cv_pct: float = Field(default=10.0, gt=0.0)
 
 
 class MemoryConfig(BaseModel):

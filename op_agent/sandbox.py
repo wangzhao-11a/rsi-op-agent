@@ -191,6 +191,8 @@ def evaluate_gates(
     hw: HardwareProfile,
     exit_code: int = 0,
     raw_output: str = "",
+    step_budget: dict | None = None,
+    trace_index=None,
 ) -> GateDecision:
     """Evaluate mandatory gates for both `kernel` and `framework` modes plus bubble regression guard."""
     if exit_code != 0:
@@ -336,9 +338,11 @@ def evaluate_gates(
         hints.append("空泡回归护栏未通过：" + "; ".join(bubble_errs[:5]) + "。检查是否新增了 Python 胶水、隐式同步或图切分。")
     details["bubble_regression_errors"] = bubble_errs
 
-    # Gate 5: Speedup / Bubble reduction & multi-M no-regression
+    # Gate 5: ABBA noise-before-performance, Speedup / Step-Impact, Amdahl Bound & multi-M no-regression
     spd_errs: list[str] = []
     reg_errs: list[str] = []
+    abba_errs: list[str] = []
+    amdahl_errs: list[str] = []
     pool_mb = float(report.get("pool_mb", 0.0) or 0.0)
     cold_l2 = bool(report.get("cold_l2", False) or pool_mb >= hw.cold_pool_mb)
     if not is_framework and thresholds.require_cold_l2 and not cold_l2:
@@ -352,6 +356,36 @@ def evaluate_gates(
         base_ms = base_ms or primary_case.get("baseline_host_ms")
         cand_ms = cand_ms or primary_case.get("host_wall_ms")
 
+    # InferRSI noise-before-performance gate (when ABBA stats provided or required)
+    abba = report.get("abba") if isinstance(report.get("abba"), dict) else None
+    if abba is None and isinstance(primary_case.get("abba"), dict):
+        abba = primary_case.get("abba")
+    if abba is not None:
+        cv = abba.get("baseline_cv_pct")
+        if cv is not None and float(cv) > thresholds.max_baseline_cv_pct:
+            abba_errs.append(f"baseline_cv_pct={float(cv):.2f}% > {thresholds.max_baseline_cv_pct:.1f}%")
+        ci_lo = abba.get("ci_lo")
+        if ci_lo is not None and float(ci_lo) <= 1.0:
+            abba_errs.append(f"ABBA 90% CI crosses 1.0 (ci_lo={float(ci_lo):.4f})")
+        wr = abba.get("win_rate")
+        if wr is not None and float(wr) < 0.6:
+            abba_errs.append(f"ABBA win_rate={float(wr):.2f} < 0.60")
+        if not base_ms and abba.get("baseline_ms"):
+            base_ms = abba["baseline_ms"]
+        if not cand_ms and abba.get("steady_ms"):
+            cand_ms = abba["steady_ms"]
+    elif thresholds.require_abba_stats:
+        abba_errs.append("missing report['abba'] from op_agent_harness.bench_abba_pair()")
+
+    effective_min_delta_ms = max(
+        thresholds.min_tok_delta_ms,
+        float((step_budget or {}).get("effective_min_delta_ms") or 0.0),
+    )
+    required_gain_pct = max(
+        thresholds.min_step_gain_pct,
+        float((step_budget or {}).get("required_gain_pct") or 0.0),
+    )
+
     calls_per_tok = float(report.get("calls_per_tok", 1.0) or 1.0)
     speedup = None
     tok_delta_ms = None
@@ -359,15 +393,47 @@ def evaluate_gates(
     if base_ms and cand_ms and cand_ms > 0:
         speedup = base_ms / cand_ms
         tok_delta_ms = (base_ms - cand_ms) * calls_per_tok
-        meets_perf = (speedup >= thresholds.min_speedup_ratio) or (tok_delta_ms >= thresholds.min_tok_delta_ms)
-        meets_struct = structural_ok and (cand_ms <= base_ms)
-        if not meets_perf and not meets_struct:
-            spd_errs.append(
-                f"primary M={primary_case.get('m')}: speedup={speedup:.3f}x (<{thresholds.min_speedup_ratio}x) "
-                f"and tok_delta={tok_delta_ms:.3f}ms (<{thresholds.min_tok_delta_ms:.2f}ms)"
+        if thresholds.enforce_step_impact:
+            meets_perf = (speedup >= thresholds.min_speedup_ratio) and (tok_delta_ms >= effective_min_delta_ms)
+            meets_struct = (
+                thresholds.allow_structural_only
+                and structural_ok
+                and (cand_ms <= base_ms)
             )
-    elif not structural_ok:
+        else:
+            meets_perf = (speedup >= thresholds.min_speedup_ratio) or (tok_delta_ms >= effective_min_delta_ms)
+            meets_struct = structural_ok and (cand_ms <= base_ms)
+        if not meets_perf and not meets_struct:
+            op_word = "AND" if thresholds.enforce_step_impact else "or"
+            spd_errs.append(
+                f"primary M={primary_case.get('m')}: speedup={speedup:.3f}x (need >= {thresholds.min_speedup_ratio}x) "
+                f"{op_word} tok_delta={tok_delta_ms:.3f}ms (need >= {effective_min_delta_ms:.3f}ms)"
+            )
+    elif not (structural_ok and (thresholds.allow_structural_only or not thresholds.enforce_step_impact)):
         spd_errs.append("missing baseline_ms/steady_ms (or baseline_host_ms/host_wall_ms) on primary case")
+
+    # Deterministic Trace-Backed Amdahl Upper-Bound Gate (anti-toy-microbench)
+    amdahl_info: dict | None = None
+    if thresholds.require_trace_amdahl and trace_index is not None:
+        target_sym = str(report.get("target_symbol") or "").strip()
+        if not target_sym:
+            amdahl_errs.append("missing report['target_symbol'] matching a profiled trace event")
+        else:
+            try:
+                amdahl_info = trace_index.estimate_amdahl_bound(target_sym, measured_speedup=speedup or 1.0)
+            except Exception as exc:
+                amdahl_errs.append(f"trace Amdahl lookup failed for {target_sym!r}: {exc}")
+            else:
+                if amdahl_info.get("matched_count", 0) == 0:
+                    amdahl_errs.append(
+                        f"target_symbol={target_sym!r} matched 0 events in trace; provide an actual trace function/kernel name"
+                    )
+                elif required_gain_pct > 0.0 and amdahl_info.get("amdahl_max_gain_pct", 0.0) < required_gain_pct:
+                    amdahl_errs.append(
+                        f"target_symbol={target_sym!r} wall_share={amdahl_info['target_share_pct']:.2f}% "
+                        f"@ speedup={amdahl_info['measured_speedup']:.2f}x => Amdahl upper bound "
+                        f"{amdahl_info['amdahl_max_gain_pct']:.2f}% < required {required_gain_pct:.2f}%"
+                    )
 
     for c in cases:
         bm = c.get("baseline_ms")
@@ -378,12 +444,27 @@ def evaluate_gates(
         if bm and cm and bm > 0 and cm / bm > thresholds.max_regression_ratio:
             reg_errs.append(f"M={c.get('m')}: {cm:.3f}ms vs base {bm:.3f}ms ({cm/bm:.2f}x)")
 
+    if abba_errs:
+        failed.append("abba_stats")
+        hints.append(
+            "ABBA 统计/噪声门控未通过：" + "; ".join(abba_errs[:5])
+            + "。请使用 op_agent_harness.bench_abba_pair() 并在低噪声稳态下验证显著加速。"
+        )
     if reg_errs:
         failed.append("multi_m_regression")
         hints.append("多档并发退化门控未通过：" + "; ".join(reg_errs[:5]) + "。")
     if spd_errs:
         failed.append("speedup")
-        hints.append("收益门控未通过：" + "; ".join(spd_errs[:5]) + "。若 headroom 不足请放弃该假设。")
+        hints.append(
+            "收益/整步影响门控未通过：" + "; ".join(spd_errs[:5])
+            + "。禁止提交对整步耗时贡献低于门槛的微优化；若该方向 headroom 不足请立即放弃并转向更高占比瓶颈。"
+        )
+    if amdahl_errs:
+        failed.append("amdahl_headroom")
+        hints.append(
+            "Trace Amdahl 理论收益上界门控未通过：" + "; ".join(amdahl_errs[:3])
+            + "。请用 query_trace(action='amdahl_check', pattern=...) 先确认目标在真实 trace 中的墙钟占比足够高。"
+        )
 
     details.update(
         {
@@ -391,14 +472,21 @@ def evaluate_gates(
             "pool_mb": pool_mb,
             "speedup": round(speedup, 4) if speedup is not None else None,
             "tok_delta_ms": round(tok_delta_ms, 4) if tok_delta_ms is not None else None,
+            "effective_min_delta_ms": round(effective_min_delta_ms, 4),
+            "required_gain_pct": round(required_gain_pct, 2),
             "structural_reduction": structural_ok,
+            "abba": abba,
+            "abba_errors": abba_errs,
+            "amdahl": amdahl_info,
+            "amdahl_errors": amdahl_errs,
             "speedup_errors": spd_errs,
             "regression_errors": reg_errs,
         }
     )
 
     passed = not failed
-    fatal_headroom = (failed == ["speedup"]) and not reg_errs and (True if is_framework else cold_l2)
+    headroom_only = bool(failed) and set(failed) <= {"speedup", "amdahl_headroom"}
+    fatal_headroom = headroom_only and not reg_errs and (True if is_framework else cold_l2)
     if passed:
         prefix = "ALL GATES PASSED [framework]" if is_framework else "ALL 4 GATES PASSED"
         if speedup is not None and tok_delta_ms is not None:
@@ -430,11 +518,37 @@ class SandboxRunner:
         thresholds: GateThresholds,
         hw: HardwareProfile,
         mock_fn: Callable[[Path], tuple[int, str]] | None = None,
+        step_budget: dict | None = None,
+        trace_index=None,
     ):
         self.cfg = cfg
         self.thresholds = thresholds
         self.hw = hw
         self.mock_fn = mock_fn
+        self.step_budget = step_budget
+        self.trace_index = trace_index
+
+    def _run_external_gate(self, workspace: Path) -> tuple[int, str]:
+        cmd = (self.cfg.external_gate_cmd or "").strip()
+        if not cmd:
+            return 0, ""
+        env = {**os.environ, **self.cfg.extra_env, "RSI_WORKSPACE": str(workspace)}
+        with DeviceLock(self.cfg.lock_file):
+            try:
+                p = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=workspace,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.cfg.timeout_s,
+                )
+                return p.returncode, (p.stdout or "") + "\n" + (p.stderr or "")
+            except subprocess.TimeoutExpired:
+                return 124, f"External gate timed out after {self.cfg.timeout_s:.0f}s"
 
     def run_script_raw(self, workspace: Path, script_rel: str) -> tuple[int, str]:
         """Run an arbitrary workspace-relative script in the sandbox under exclusive DeviceLock."""
@@ -462,7 +576,27 @@ class SandboxRunner:
 
         rc, out = self.run_script_raw(workspace, verify_script_rel)
         report = parse_report_json(out)
-        return evaluate_gates(report, self.thresholds, self.hw, exit_code=rc, raw_output=out)
+        dec = evaluate_gates(
+            report,
+            self.thresholds,
+            self.hw,
+            exit_code=rc,
+            raw_output=out,
+            step_budget=self.step_budget,
+            trace_index=self.trace_index,
+        )
+        if dec.passed and self.cfg.external_gate_cmd.strip():
+            ext_rc, ext_out = self._run_external_gate(workspace)
+            if ext_rc != 0:
+                return GateDecision(
+                    passed=False,
+                    failed_gates=["external_gate"],
+                    summary=f"Immutable external gate failed (rc={ext_rc})",
+                    repair_hint="外部只读评测门禁未通过，请根据输出修复真实引擎路径退化或正确性问题。",
+                    details={**dec.details, "external_gate_rc": ext_rc},
+                    raw_output=ext_out[-2500:],
+                )
+        return dec
 
     def _write_harness(self, target_dir: Path) -> Path:
         target_dir.mkdir(parents=True, exist_ok=True)

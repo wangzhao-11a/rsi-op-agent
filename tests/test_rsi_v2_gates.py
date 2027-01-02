@@ -1,0 +1,271 @@
+"""Tests for RSI v2 gates: step-impact floor, trace-backed Amdahl bound, ABBA noise gate, and 3-state memory."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from op_agent.backends import get_profile
+from op_agent.config import (
+    AgentConfig,
+    CodexConfig,
+    EngineConfig,
+    GateThresholds,
+    HardwareConfig,
+    MemoryConfig,
+    ProfilerConfig,
+    SandboxConfig,
+)
+from op_agent.loop import OpAgentLoop
+from op_agent.memory import MemoryStore, ingest_rsi_ledger
+from op_agent.profiler import TraceQueryIndex
+from op_agent.sandbox import SandboxRunner, evaluate_gates
+from op_agent.verify_templates import REPORT_PREFIX
+
+
+def _make_sample_trace(path: Path) -> Path:
+    """Create a 100ms trace where `uses_turboquant_groups` is 1.5% and `build_attn_metadata` is 35%."""
+    events = [
+        # Two device kernels defining 100ms wall span [0, 100_000us]
+        {"ph": "X", "pid": 1, "tid": 3, "cat": "kernel", "name": "k_start", "ts": 0, "dur": 1000},
+        {"ph": "X", "pid": 1, "tid": 3, "cat": "kernel", "name": "k_end", "ts": 99000, "dur": 1000},
+        # Mosquito-meat helper: 1.5ms total (1.5% of 100ms wall)
+        {"ph": "X", "pid": 10, "tid": 10, "cat": "python_function", "name": "cache.py(36): uses_turboquant_groups", "ts": 2000, "dur": 1500},
+        # Dominant host frame: 35ms total (35% of 100ms wall), plus a nested call to verify union merging (no >100% double-count)
+        {"ph": "X", "pid": 10, "tid": 10, "cat": "python_function", "name": "attn_utils.py(329): build_attn_metadata", "ts": 10000, "dur": 35000},
+        {"ph": "X", "pid": 10, "tid": 10, "cat": "python_function", "name": "attn_utils.py(329): build_attn_metadata", "ts": 15000, "dur": 10000},
+    ]
+    path.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+    return path
+
+
+def test_enforce_step_impact_rejects_high_speedup_mosquito_meat():
+    hw = get_profile("ascend-910b")
+    th = GateThresholds(
+        enforce_step_impact=True,
+        allow_structural_only=False,
+        min_speedup_ratio=1.05,
+        min_tok_delta_ms=0.8,
+        min_step_gain_pct=5.0,
+        require_cold_l2=False,
+    )
+    # 271x speedup on a 0.041ms toy helper must be REJECTED (closes OR loophole)
+    rep = {
+        "mode": "framework",
+        "primary_m": 1,
+        "jit_warnings": 0,
+        "sync_count": 0,
+        "baseline_sync_count": 1,
+        "cases": [
+            {
+                "m": 1,
+                "exact_match": True,
+                "graph_ok": True,
+                "first_ms": 0.001,
+                "steady_ms": 0.00015,
+                "baseline_ms": 0.041,
+            }
+        ],
+    }
+    dec = evaluate_gates(rep, th, hw, step_budget={"effective_min_delta_ms": 0.91, "required_gain_pct": 5.0})
+    assert not dec.passed
+    assert "speedup" in dec.failed_gates
+    assert dec.fatal_headroom is True
+
+
+def test_trace_amdahl_gate_blocks_low_wall_share_and_accepts_dominant_hotspot(tmp_path: Path):
+    tp = _make_sample_trace(tmp_path / "trace.json")
+    hw = get_profile("ascend-910b")
+    idx = TraceQueryIndex(tp, hw=hw)
+
+    # Check interval merging: nested build_attn_metadata must merge to 35ms (35%), not 45ms
+    b_big = idx.estimate_amdahl_bound("build_attn_metadata", measured_speedup=1.30)
+    assert b_big["target_union_ms"] == 35.0
+    assert b_big["target_share_pct"] == 35.0
+    assert b_big["amdahl_max_gain_pct"] > 8.0
+
+    # Mosquito target: 1.5% share even at 271x speedup => Amdahl max 1.49% < 5.0%
+    b_tiny = idx.estimate_amdahl_bound("uses_turboquant_groups", measured_speedup=271.0)
+    assert b_tiny["target_share_pct"] == 1.5
+    assert b_tiny["amdahl_max_gain_pct"] < 1.51
+
+    th = GateThresholds(
+        enforce_step_impact=True,
+        allow_structural_only=False,
+        min_tok_delta_ms=0.8,
+        min_step_gain_pct=5.0,
+        require_trace_amdahl=True,
+        require_cold_l2=False,
+    )
+    # Even if agent inflates calls_per_tok to fake tok_delta_ms=2.0, trace Amdahl catches it!
+    fake_rep = {
+        "mode": "framework",
+        "target_symbol": "uses_turboquant_groups",
+        "primary_m": 1,
+        "calls_per_tok": 50.0,
+        "jit_warnings": 0,
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 0.01, "steady_ms": 0.001, "baseline_ms": 0.05}],
+    }
+    dec_fail = evaluate_gates(fake_rep, th, hw, step_budget={"effective_min_delta_ms": 0.9, "required_gain_pct": 5.0}, trace_index=idx)
+    assert not dec_fail.passed
+    assert "amdahl_headroom" in dec_fail.failed_gates
+    assert dec_fail.fatal_headroom is True
+
+    # Real dominant target with 1.30x speedup and 3.5ms delta passes cleanly
+    real_rep = {
+        "mode": "framework",
+        "target_symbol": "build_attn_metadata",
+        "primary_m": 1,
+        "calls_per_tok": 1.0,
+        "jit_warnings": 0,
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 12.0, "steady_ms": 11.5, "baseline_ms": 15.0}],
+    }
+    dec_ok = evaluate_gates(real_rep, th, hw, step_budget={"effective_min_delta_ms": 0.9, "required_gain_pct": 5.0}, trace_index=idx)
+    assert dec_ok.passed, dec_ok.summary
+
+
+def test_abba_noise_before_performance_gate():
+    hw = get_profile("ascend-910b")
+    th = GateThresholds(
+        enforce_step_impact=True,
+        require_abba_stats=True,
+        max_baseline_cv_pct=8.0,
+        min_tok_delta_ms=0.8,
+        require_cold_l2=False,
+    )
+    base_rep = {
+        "mode": "framework",
+        "primary_m": 1,
+        "jit_warnings": 0,
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 12.0, "steady_ms": 11.0, "baseline_ms": 15.0}],
+    }
+    # Missing abba rejected when require_abba_stats=True
+    assert "abba_stats" in evaluate_gates(base_rep, th, hw).failed_gates
+
+    # Noisy baseline or CI crossing 1.0 rejected
+    noisy = {**base_rep, "abba": {"baseline_cv_pct": 14.2, "ci_lo": 0.98, "ci_hi": 1.40, "win_rate": 0.50}}
+    dec_noisy = evaluate_gates(noisy, th, hw)
+    assert not dec_noisy.passed
+    assert "abba_stats" in dec_noisy.failed_gates
+    assert dec_noisy.fatal_headroom is False  # noisy is NOT fatal headroom
+
+    # Clean ABBA stats pass
+    clean = {**base_rep, "abba": {"baseline_cv_pct": 1.5, "ci_lo": 1.25, "ci_hi": 1.42, "win_rate": 0.94}}
+    assert evaluate_gates(clean, th, hw).passed
+
+
+def test_infer_rsi_three_state_memory_distillation_and_replay_promotion(tmp_path: Path):
+    mem = MemoryStore(tmp_path / "mem")
+    scope = {"soc": "ascend-910b", "engine": "vllm-ascend", "model": "Qwen4-35B-A3B-w4a8", "op": ""}
+    fct = mem.add("fact", scope, "host bound 65% idle")
+    assert fct is not None
+
+    # 1. Inner submission must NOT count as a 'win'
+    mem.record_attribution([fct["id"]], "submitted", op="cand-x")
+    st = mem.attribution_stats()[fct["id"]]
+    assert st["wins"] == 0 and st["submitted"] == 1
+
+    # 2. Outer INCONCLUSIVE (insufficient, -0.8%) writes NO recipe, records inconclusive, and writes [below_bar] negative card
+    ledger1 = tmp_path / "run1" / "ledger.jsonl"
+    ledger1.parent.mkdir()
+    ledger1.write_text(
+        json.dumps({
+            "n": 1, "id": "tiny-memo", "commit": "aaa111", "verdict": "insufficient",
+            "stage": "主负载", "reason": "端到端 -0.8%，未过容差",
+            "changed": ["vllm_ascend/cache.py"], "primary": {"e2e": {"ratio": 0.992}},
+            "cited_memory_ids": [fct["id"]],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    c1 = ingest_rsi_ledger(mem, ledger1, scope)
+    assert c1["recipes"] == 0
+    assert c1["failures"] == 1  # [below_bar] negative card
+    assert mem.attribution_stats()[fct["id"]]["wins"] == 0
+    assert mem.attribution_stats()[fct["id"]]["inconclusives"] == 1
+    assert "[below_bar]" in mem.load_kind("failure")[0]["summary"]
+
+    # 3. First outer PASS creates recipe with confidence='candidate' and records win
+    ledger2 = tmp_path / "run2" / "ledger.jsonl"
+    ledger2.parent.mkdir()
+    ledger2.write_text(
+        json.dumps({
+            "n": 1, "id": "attn-meta-pool", "commit": "bbb222", "verdict": "improve",
+            "stage": "主负载", "reason": "端到端 -8.5%", "action_type": "framework_patch",
+            "changed": ["vllm_ascend/worker/v2/attn_utils.py"], "primary": {"e2e": {"ratio": 0.915}},
+            "cited_memory_ids": [fct["id"]],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    c2 = ingest_rsi_ledger(mem, ledger2, scope)
+    assert c2["recipes"] == 1
+    recipes = mem.load_kind("recipe")
+    assert len(recipes) == 1 and recipes[0]["confidence"] == "candidate"
+    assert mem.attribution_stats()[fct["id"]]["wins"] == 1
+
+    # 4. Second independent outer PASS promotes same recipe from 'candidate' -> 'verified'
+    ledger3 = tmp_path / "run3" / "ledger.jsonl"
+    ledger3.parent.mkdir()
+    ledger3.write_text(
+        json.dumps({
+            "n": 1, "id": "attn-meta-pool", "commit": "ccc333", "verdict": "improve",
+            "stage": "主负载", "reason": "独立复测端到端 -8.2%", "action_type": "framework_patch",
+            "changed": ["vllm_ascend/worker/v2/attn_utils.py"], "primary": {"e2e": {"ratio": 0.918}},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    ingest_rsi_ledger(mem, ledger3, scope)
+    recipes_after = mem.load_kind("recipe")
+    assert len(recipes_after) == 1
+    assert recipes_after[0]["confidence"] == "verified"
+    md = mem.render_markdown(scope)
+    assert "[verified]" in md and "invalidators:" in md
+
+
+def test_dynamic_step_budget_and_external_gate(tmp_path: Path):
+    run_dir = tmp_path / "outer_run"
+    run_dir.mkdir()
+    (run_dir / "state.json").write_text(
+        json.dumps({"noise": {"W0": {"rms": {"e2e": 0.0165}}}}),
+        encoding="utf-8",
+    )
+    ctx = {
+        "run_dir": str(run_dir),
+        "best_metrics_seconds": {"W0": {"ttft": 0.36, "tpot": 0.01813, "e2e": 2.667}},
+    }
+    cfg = AgentConfig(
+        hardware=HardwareConfig(profile="ascend-910b"),
+        engine=EngineConfig(name="vllm-ascend", model="Q4", allowed_paths=["vllm_ascend/"]),
+        codex=CodexConfig(mode="replay"),
+        gates=GateThresholds(min_tok_delta_ms=0.5, min_step_gain_pct=5.0, outer_tol_multiplier=2.0),
+        sandbox=SandboxConfig(mode="mock", lock_file=str(tmp_path / "lock"), external_gate_cmd=f'"{sys.executable}" -c "import sys; sys.exit(1)"'),
+        memory=MemoryConfig(root=str(tmp_path / "mem")),
+        artifacts_dir=str(tmp_path / "runs"),
+    )
+    loop = OpAgentLoop(cfg)
+    sb = loop._extract_step_budget(ctx)
+    assert sb is not None
+    assert sb["base_tpot_ms"] == 18.13
+    assert sb["outer_tol_pct"] == 2.48
+    assert sb["required_gain_pct"] == 5.0
+    assert sb["effective_min_delta_ms"] >= 0.90
+
+    # External gate failure rejects even when inner mock verify passes
+    ws = tmp_path / "ws"
+    (ws / ".op_agent").mkdir(parents=True)
+    (ws / ".op_agent" / "verify.py").write_text("# dummy\n", encoding="utf-8")
+    pass_rep = {
+        "mode": "framework",
+        "primary_m": 1,
+        "jit_warnings": 0,
+        "cases": [{"m": 1, "exact_match": True, "graph_ok": True, "first_ms": 10.0, "steady_ms": 10.0, "baseline_ms": 15.0}],
+    }
+    runner = SandboxRunner(
+        cfg.sandbox,
+        GateThresholds(require_cold_l2=False),
+        cfg.hw,
+        mock_fn=lambda _w: (0, REPORT_PREFIX + json.dumps(pass_rep)),
+    )
+    dec = runner.run(ws, ".op_agent/verify.py")
+    assert not dec.passed
+    assert dec.failed_gates == ["external_gate"]

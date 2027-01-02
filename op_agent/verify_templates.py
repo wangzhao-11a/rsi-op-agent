@@ -144,4 +144,97 @@ def bench_e2e_pair(base_fn, cand_fn, warmup: int = 3, rep: int = 15, sync_after:
         "host_speedup": (base_ms / cand_ms) if cand_ms > 0 else 0.0,
         "host_delta_ms": base_ms - cand_ms,
     }
+
+
+def make_ro_l2_flush(min_mb: float = 384.0):
+    """Allocate a read-only L2 cache eviction buffer (>= min_mb MB) and return a flush callable (never zero_())."""
+    import torch
+
+    dev, _ = _get_backend()
+    num_floats = max(1, int((min_mb * 1024 * 1024) // 4))
+    buf = torch.ones(num_floats, device=dev, dtype=torch.float32)
+
+    def flush_ro() -> None:
+        _ = buf.sum()
+
+    return flush_ro
+
+
+def bench_abba_pair(
+    base_fn,
+    cand_fn,
+    repeats: int = 16,
+    warmup: int = 8,
+    sync_after: bool = True,
+    flush_fn=None,
+) -> dict:
+    """Run interleaved A-B-B-A quadruplets and return drift-cancelled stats (infer-rsi / puppy-evo discipline)."""
+    import math
+    import random
+    import statistics
+    import time
+
+    _, backend = _get_backend()
+    n_quads = max(4, int(repeats))
+
+    def _run_one(fn) -> float:
+        if flush_fn is not None:
+            flush_fn()
+            if sync_after:
+                backend.synchronize()
+        t0 = time.perf_counter()
+        fn()
+        if sync_after:
+            backend.synchronize()
+        return (time.perf_counter() - t0) * 1000.0
+
+    for _ in range(max(1, int(warmup))):
+        base_fn()
+        cand_fn()
+        if sync_after:
+            backend.synchronize()
+
+    a_legs: list[float] = []
+    b_legs: list[float] = []
+    log_ratios: list[float] = []
+    for _ in range(n_quads):
+        a1 = _run_one(base_fn)
+        b1 = _run_one(cand_fn)
+        b2 = _run_one(cand_fn)
+        a2 = _run_one(base_fn)
+        a_legs.extend((a1, a2))
+        b_legs.extend((b1, b2))
+        a_bar = 0.5 * (a1 + a2)
+        b_bar = 0.5 * (b1 + b2)
+        if a_bar > 0 and b_bar > 0:
+            log_ratios.append(math.log(a_bar / b_bar))
+
+    mean_lr = sum(log_ratios) / len(log_ratios)
+    geomean_speedup = math.exp(mean_lr)
+    rng = random.Random(20260101)
+    boot_means: list[float] = []
+    n_lr = len(log_ratios)
+    for _ in range(400):
+        sample = [log_ratios[rng.randrange(n_lr)] for _ in range(n_lr)]
+        boot_means.append(sum(sample) / n_lr)
+    boot_means.sort()
+    ci_lo = math.exp(boot_means[int(0.05 * len(boot_means))])
+    ci_hi = math.exp(boot_means[int(0.95 * len(boot_means))])
+    win_rate = sum(1 for x in log_ratios if x > 0.0) / n_lr
+    a_med = statistics.median(a_legs)
+    b_med = statistics.median(b_legs)
+    a_mean = statistics.fmean(a_legs)
+    a_std = statistics.stdev(a_legs) if len(a_legs) > 1 else 0.0
+    baseline_cv_pct = (100.0 * a_std / a_mean) if a_mean > 0 else 0.0
+    return {
+        "repeats": n_quads,
+        "baseline_ms": round(a_med, 6),
+        "steady_ms": round(b_med, 6),
+        "delta_ms": round(a_med - b_med, 6),
+        "geomean_speedup": round(geomean_speedup, 6),
+        "ci_lo": round(ci_lo, 6),
+        "ci_hi": round(ci_hi, 6),
+        "win_rate": round(win_rate, 4),
+        "baseline_cv_pct": round(baseline_cv_pct, 3),
+    }
 '''

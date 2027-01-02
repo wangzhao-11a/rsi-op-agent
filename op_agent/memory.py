@@ -79,6 +79,9 @@ class MemoryStore:
         status: str = "verified",
         dedup_key: str | None = None,
         record_id: str | None = None,
+        confidence: str = "verified",
+        action_type: str = "",
+        invalidators: list[str] | None = None,
     ) -> dict | None:
         """Append a record if not already present (by dedup_key or id). Returns None if skipped."""
         self.root.mkdir(parents=True, exist_ok=True)
@@ -98,11 +101,78 @@ class MemoryStore:
             "summary": summary,
             "evidence": evidence or {},
             "status": status,
+            "confidence": confidence,
+            "action_type": action_type,
+            "invalidators": list(invalidators or []),
             "created_at": _now_iso(),
         }
         with self._path(kind).open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return rec
+
+    def promote_or_add_recipe(
+        self,
+        scope: dict[str, str],
+        summary: str,
+        evidence: dict | None = None,
+        dedup_key: str | None = None,
+        action_type: str = "",
+    ) -> tuple[dict | None, bool]:
+        """InferRSI-style two-step promotion: 1st outer PASS -> candidate, 2nd independent PASS -> verified.
+
+        Returns (record, promoted_existing).
+        """
+        self.root.mkdir(parents=True, exist_ok=True)
+        norm_scope = {k: str(scope.get(k, "") or "") for k in ("soc", "engine", "model", "op")}
+        ev = dict(evidence or {})
+        run_id = str(ev.get("run_id") or "")
+        commit = str(ev.get("commit") or "")
+        rows = self.load_kind("recipe")
+
+        # Skip if exact dedup_key already ingested
+        if dedup_key and any(r.get("dedup_key") == dedup_key for r in rows):
+            return None, False
+
+        # Look for an existing candidate/verified recipe with identical full scope from a different run/commit
+        for idx, r in enumerate(rows):
+            if r.get("scope") != norm_scope or r.get("status") != "verified":
+                continue
+            prev_ev = r.get("evidence") or {}
+            prev_runs = set(prev_ev.get("replayed_runs") or [])
+            if prev_ev.get("run_id"):
+                prev_runs.add(str(prev_ev["run_id"]))
+            prev_commits = set(prev_ev.get("replayed_commits") or [])
+            if prev_ev.get("commit"):
+                prev_commits.add(str(prev_ev["commit"]))
+            is_independent = (bool(run_id) and run_id not in prev_runs) or (
+                bool(commit) and commit not in prev_commits
+            )
+            if is_independent:
+                r["confidence"] = "verified"
+                if action_type and not r.get("action_type"):
+                    r["action_type"] = action_type
+                prev_ev["replayed_runs"] = sorted(prev_runs | ({run_id} if run_id else set()))
+                prev_ev["replayed_commits"] = sorted(prev_commits | ({commit} if commit else set()))
+                prev_ev["latest_summary"] = summary
+                r["evidence"] = prev_ev
+                r["updated_at"] = _now_iso()
+                rows[idx] = r
+                self._path("recipe").write_text(
+                    "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows),
+                    encoding="utf-8",
+                )
+                return r, True
+
+        rec = self.add(
+            "recipe",
+            scope=norm_scope,
+            summary=summary,
+            evidence=ev,
+            dedup_key=dedup_key,
+            confidence="candidate",
+            action_type=action_type,
+        )
+        return rec, False
 
     def record_attribution(
         self,
@@ -149,7 +219,9 @@ class MemoryStore:
             mid = str(rec.get("id") or "").strip()
             if not mid:
                 continue
-            slot = stats.setdefault(mid, {"uses": 0, "wins": 0, "losses": 0, "abandons": 0})
+            slot = stats.setdefault(
+                mid, {"uses": 0, "wins": 0, "losses": 0, "abandons": 0, "inconclusives": 0, "submitted": 0}
+            )
             slot["uses"] += 1
             oc = rec.get("outcome")
             if oc == "win":
@@ -158,6 +230,10 @@ class MemoryStore:
                 slot["losses"] += 1
             elif oc == "abandon":
                 slot["abandons"] += 1
+            elif oc == "inconclusive":
+                slot["inconclusives"] += 1
+            elif oc == "submitted":
+                slot["submitted"] += 1
         return stats
 
     def query(self, scope: dict[str, str], max_items_per_kind: int = 12) -> dict[str, list[dict]]:
@@ -200,9 +276,20 @@ class MemoryStore:
             for r in rows:
                 op = r.get("scope", {}).get("op")
                 op_tag = f"[{op}] " if op else ""
+                conf = r.get("confidence")
+                conf_tag = f"[{conf}] " if kind == "recipe" and conf else ""
                 st = stats.get(r["id"])
-                stat_tag = f" (wins={st['wins']}/{st['uses']})" if st else ""
-                lines.append(f"- `{r['id']}` {op_tag}{r['summary']}{stat_tag}")
+                stat_tag = ""
+                if st:
+                    parts = [f"wins={st['wins']}/{st['uses']}"]
+                    if st.get("losses"):
+                        parts.append(f"losses={st['losses']}")
+                    if st.get("inconclusives"):
+                        parts.append(f"inconclusive={st['inconclusives']}")
+                    stat_tag = " (" + ", ".join(parts) + ")"
+                invs = r.get("invalidators") or []
+                inv_tag = f" | invalidators: {'; '.join(invs[:2])}" if invs else ""
+                lines.append(f"- `{r['id']}` {conf_tag}{op_tag}{r['summary']}{stat_tag}{inv_tag}")
             lines.append("")
         if not any_rows:
             lines.append("（当前作用域暂无历史记忆。）")
@@ -239,15 +326,16 @@ def ingest_rsi_ledger(
         scope = {**base_scope, "op": cid}
 
         cited = e.get("cited_memory_ids") or []
+        action_type = str(e.get("action_type") or "")
         if verdict == "improve":
             e2e = (e.get("primary") or {}).get("e2e") or {}
             delta_s = f" (W0 e2e {(e2e['ratio'] - 1) * 100:+.1f}%)" if "ratio" in e2e else ""
-            rec = store.add(
-                "recipe",
+            rec, _promoted = store.promote_or_add_recipe(
                 scope=scope,
                 summary=f"{cid}: {reason}{delta_s}; files={changed}",
                 evidence={"run_id": rid, "n": n, "commit": commit, "primary": e.get("primary"), "l1": e.get("l1")},
                 dedup_key=dkey,
+                action_type=action_type,
             )
             if rec:
                 counts["recipes"] += 1
@@ -262,11 +350,32 @@ def ingest_rsi_ledger(
                 summary=f"{cid} ({stage}): {reason}{l1_s}; files={changed}",
                 evidence={"run_id": rid, "n": n, "commit": commit, "stage": stage, "l1": l1, "guards": e.get("guards")},
                 dedup_key=dkey,
+                action_type=action_type,
+                invalidators=[f"do not re-apply same edit on {changed} without addressing {stage} failure"],
             )
             if rec:
                 counts["failures"] += 1
             if cited:
                 store.record_attribution(cited, "loss", op=cid, run_id=rid, details={"stage": stage})
+        elif verdict == "insufficient":
+            # InferRSI 3-state rule: INCONCLUSIVE never writes a positive recipe or 'win' attribution.
+            if cited:
+                store.record_attribution(cited, "inconclusive", op=cid, run_id=rid, details={"stage": stage})
+            e2e = (e.get("primary") or {}).get("e2e") or {}
+            ratio = e2e.get("ratio")
+            if isinstance(ratio, (int, float)) and abs(float(ratio) - 1.0) < 0.015:
+                delta_s = f" (W0 e2e {(float(ratio) - 1.0) * 100:+.1f}%)"
+                rec = store.add(
+                    "failure",
+                    scope=scope,
+                    summary=f"[below_bar] {cid} ({stage}): {reason}{delta_s}; files={changed}",
+                    evidence={"run_id": rid, "n": n, "commit": commit, "stage": stage, "primary": e.get("primary"), "subkind": "below_bar"},
+                    dedup_key=f"{dkey}:below_bar",
+                    action_type=action_type,
+                    invalidators=["only retry if trace-proven wall share clears min_step_gain_pct and verified delta clears outer tolerance"],
+                )
+                if rec:
+                    counts["failures"] += 1
     return counts
 
 
