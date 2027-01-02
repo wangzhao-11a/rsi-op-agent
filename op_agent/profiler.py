@@ -227,6 +227,7 @@ _HOST_PY_BOILERPLATE = (
     "worker_busy_loop",
     "async_output_busy_",
     "decorate_context",
+    "tqdm/",
 )
 
 _STACK_CATS = {"python_function", "cpu_op", "user_annotation"}

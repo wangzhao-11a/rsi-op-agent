@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -248,6 +249,7 @@ class OpAgentLoop:
             outer_brief = Path(rsi_brief_path).read_text(encoding="utf-8")
 
         roofline_md = self._load_roofline_md(ws)
+        deadline = time.monotonic() + float(self.cfg.codex.timeout_s)
         trajectory: list[dict] = []
         prior_attempts: list[str] = []
 
@@ -258,6 +260,17 @@ class OpAgentLoop:
             current_op = ""
 
             for it in range(1, self.cfg.codex.max_inner_iters + 1):
+                if deadline - time.monotonic() < 60.0:
+                    trajectory.append({
+                        "hypothesis": h_idx,
+                        "iter": it,
+                        "outcome": "budget_exhausted",
+                        "reason": f"remaining wall-clock budget < 60s (limit={self.cfg.codex.timeout_s:.0f}s)",
+                    })
+                    _reset_workspace(ws, verify_rel)
+                    res = LoopResult(status="exhausted", trajectory=trajectory, ingested=ingested)
+                    self._save_trajectory(res)
+                    return res
                 mem_md = self.memory.render_markdown(
                     base_scope, max_items_per_kind=self.cfg.memory.max_items_per_kind
                 )
